@@ -16,10 +16,10 @@ mkdir -p "$DEST_DIR"
 rm -rf "$APP"
 osacompile -o "$APP" "$HERE/launcher.applescript"
 # ffmpeg mux helper used by the launcher (separate audio + video renditions -> one MPEG-TS stream)
-cp "$HERE/../gridplayer-mux.py" "$DEST_DIR/gridplayer-mux.py"
+cp "$HERE/../shared/gridplayer-mux.py" "$DEST_DIR/gridplayer-mux.py"
 chmod +x "$DEST_DIR/gridplayer-mux.py"
 # Stripchat / xhamsterlive loopback playlist helper
-cp "$HERE/../gridplayer-stripchat.py" "$DEST_DIR/gridplayer-stripchat.py"
+cp "$HERE/../shared/gridplayer-stripchat.py" "$DEST_DIR/gridplayer-stripchat.py"
 chmod +x "$DEST_DIR/gridplayer-stripchat.py"
 
 # osacompile does not declare URL schemes: add them to Info.plist.

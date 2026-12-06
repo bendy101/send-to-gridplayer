@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run from the repo root: node local/test-ytdlp-sites.js
+// Run from the repo root: node tools/test-ytdlp-sites.js
 'use strict';
 
 const fs = require('fs');

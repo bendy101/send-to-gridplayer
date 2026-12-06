@@ -324,7 +324,7 @@ if [ -z "$playlist" ] && command -v python3 >/dev/null 2>&1 \
    && [[ "$url" =~ (^https?://[a-z0-9.-]+\.doppiocdn[0-9]*\.[a-z]+/)|((stripchat|xhamsterlive)\.) ]]; then
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   scpy="$here/gridplayer-stripchat.py"
-  [ -f "$scpy" ] || scpy="$here/../gridplayer-stripchat.py"
+  [ -f "$scpy" ] || scpy="$here/../shared/gridplayer-stripchat.py"
   if [ -f "$scpy" ]; then
     sc="$(python3 "$scpy" "$url" 2>/dev/null | head -n1 || true)"
     case "$sc" in http://127.0.0.1:*) url="$sc" ;; esac
@@ -336,7 +336,7 @@ if [ -n "$playlist" ] && [ "${GRIDPLAYER_MUX:-0}" = 1 ] && command -v python3 >/
    && grep -qiE '^#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=' "$playlist" 2>/dev/null; then
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   muxpy="$here/gridplayer-mux.py"
-  [ -f "$muxpy" ] || muxpy="$here/../gridplayer-mux.py"
+  [ -f "$muxpy" ] || muxpy="$here/../shared/gridplayer-mux.py"
   if [ -f "$muxpy" ]; then
     slug="$(basename "$playlist" .m3u8)"
     port="$(python3 "$muxpy" "$playlist" "$slug" 2>/dev/null | head -n1 || true)"

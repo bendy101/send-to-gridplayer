@@ -1,4 +1,4 @@
-# Built binaries (download GridPlayerOpen.exe from Releases, or build from local/GridPlayerOpen.cs)
+# Built binaries (download GridPlayerOpen.exe from Releases, or build from companion/windows/GridPlayerOpen.cs)
 *.exe
 *.exe.old
 

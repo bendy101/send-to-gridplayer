@@ -10,8 +10,8 @@ DESKTOP="$APPS_DIR/gridplayer-open.desktop"
 mkdir -p "$INSTALL_DIR" "$APPS_DIR"
 # Copy to a stable location so moving the extension folder doesn't break Exec=.
 cp "$HERE/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-url.sh"
-cp "$HERE/../gridplayer-mux.py" "$INSTALL_DIR/gridplayer-mux.py"
-cp "$HERE/../gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-stripchat.py"
+cp "$HERE/../shared/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-mux.py"
+cp "$HERE/../shared/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-stripchat.py"
 chmod +x "$INSTALL_DIR/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-stripchat.py"
 
 cat > "$DESKTOP" <<DESK
