@@ -20,13 +20,11 @@ If GridPlayer itself registered the `gridplayer:` protocol and accepted those li
 
 ### Windows
 
-1. Download `GridPlayerOpen.exe` from the [latest release](https://github.com/bendy101/send-to-gridplayer/releases/latest) and put it in [`companion/windows`](companion/windows). Or [build it from source](companion/windows/BUILD.md):
+1. [`GridPlayerOpen.exe`](companion/windows/GridPlayerOpen.exe) is already in [`companion/windows`](companion/windows) (also on the [latest release](https://github.com/bendy101/send-to-gridplayer/releases/latest)). To build it yourself instead, see [BUILD.md](companion/windows/BUILD.md):
 
    ```text
    C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /nologo /target:winexe /out:GridPlayerOpen.exe GridPlayerOpen.cs
    ```
-
-   Run that from the `companion\windows` folder.
 
 2. In PowerShell, from the repo folder (no admin needed). If scripts are blocked, allow them for this session first:
 
