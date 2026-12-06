@@ -1,0 +1,1174 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Text;
+using System.Net.Sockets;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Collections.Generic;
+
+[assembly: AssemblyTitle("GridPlayerOpen")]
+[assembly: AssemblyProduct("GridPlayerOpen")]
+[assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
+[assembly: AssemblyCompany("Benedict Harris")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
+[assembly: AssemblyVersion("1.7.0.0")]
+[assembly: AssemblyFileVersion("1.7.0.0")]
+
+internal static class Program
+{
+    const string PlayerPath = @"C:\Program Files\GridPlayer\GridPlayer.exe";
+    const string Prefix = "gridplayer:";
+    const string AjaxUrl = "https://chaturbate.com/get_edge_hls_url_ajax/";
+
+    // Never use these as a playlist file name (generic path segments, not room slugs).
+    static readonly string[] ReservedSlugs = {
+        "livesession", "live", "session", "stream", "streams", "origin", "edge",
+        "v1", "playlist", "chunklist", "index", "master", "llhls", "hls",
+        "media", "video", "audio", "default", "token", "tokens", "api",
+        "static", "thumb", "ri"
+    };
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        bool dryRun = string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_DRY_RUN"), "1", StringComparison.Ordinal);
+        string raw = null;
+        if (args != null)
+        {
+            foreach (string a in args)
+            {
+                if (a == null) continue;
+                if (string.Equals(a, "--dry-run", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(a, "/dry-run", StringComparison.OrdinalIgnoreCase))
+                {
+                    dryRun = true;
+                    continue;
+                }
+                if (raw == null) raw = a;
+            }
+        }
+        if (string.IsNullOrEmpty(raw))
+            return 0;
+
+        if (raw.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+            raw = raw.Substring(Prefix.Length);
+
+        string url;
+        try
+        {
+            url = Uri.UnescapeDataString(raw);
+        }
+        catch
+        {
+            return 1;
+        }
+        if (string.IsNullOrEmpty(url))
+            return 1;
+
+        string target = url;
+        string masterSlug = null;
+        bool haveMaster = false;
+        // Chaturbate token-master rewrite is off by default: GridPlayer's
+        // yt-dlp plays https://chaturbate.com/<room>/ directly (quality menu).
+        // Set GRIDPLAYER_CB_REWRITE=1 to restore the old loopback playlist.
+        if (IsTokenMaster(url) &&
+            string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "1", StringComparison.Ordinal))
+        {
+            string slug = MmcdnSlug(url);
+            string local = TryRewriteTokenMaster(url, slug);
+            // Token already consumed (403 / no STREAM-INF): mint a fresh one.
+            if (string.IsNullOrEmpty(local) && !string.IsNullOrEmpty(slug))
+            {
+                string fresh = RefreshChaturbateToken(slug);
+                if (!string.IsNullOrEmpty(fresh))
+                    local = TryRewriteTokenMaster(fresh, slug);
+            }
+            if (!string.IsNullOrEmpty(local))
+            {
+                target = local;
+                masterSlug = slug;
+                haveMaster = true;
+            }
+        }
+
+        bool sc = false;
+        if (!haveMaster && !dryRun && ScDetect(url))
+            sc = ScInit(url);
+
+        if (dryRun)
+        {
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "dry-run.txt"), target, new UTF8Encoding(false));
+            }
+            catch { }
+            return 0;
+        }
+
+        // A playlist file is treated by GridPlayer as a finite video (here ~6 s long,
+        // looped, with its stall recovery reloading it): choppy, wrong size. A
+        // http:// URL goes through its stream resolver instead, as live, the same as
+        // any other stream. So serve the already-fetched playlist on 127.0.0.1.
+        //
+        // Even so, GridPlayer renders the master's separate audio + video renditions
+        // at a quarter of the tile and ~2 fps, while a video-only chunklist plays
+        // fine. So when ffmpeg is available, mux the two renditions into one
+        // MPEG-TS stream (-c copy, no re-encoding) and serve that on loopback.
+        TcpListener listener = null;
+        bool mux = false;
+        if (sc)
+        {
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                ScPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                ScMode = true;
+                target = "http://127.0.0.1:" + ScPort + "/" + ScLoopbackPath();
+            }
+            catch
+            {
+                listener = null;
+                ScMode = false;
+            }
+        }
+        else if (haveMaster && LastMaster != null &&
+            !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_FILE_MODE"), "1", StringComparison.Ordinal))
+        {
+            try
+            {
+                // Mux is opt-in: GridPlayer's resolver (yt-dlp) can hang forever
+                // downloading an unbounded MPEG-TS as if it were a webpage.
+                FfmpegPath = string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_MUX"), "1", StringComparison.Ordinal)
+                    ? FindFfmpeg() : null;
+                mux = FfmpegPath != null && MasterIsDemuxed(LastMaster);
+                listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                target = "http://127.0.0.1:" + port + "/" + SafeFileSlug(masterSlug ?? MmcdnSlug(url)) + (mux ? ".ts" : ".m3u8");
+            }
+            catch
+            {
+                listener = null;
+                mux = false;
+            }
+        }
+
+        var psi = new ProcessStartInfo();
+        psi.FileName = PlayerPath;
+        string extra = Environment.GetEnvironmentVariable("GRIDPLAYER_EXTRA_ARGS");   // e.g. --user-data-dir <dir> (testing)
+        psi.Arguments = (string.IsNullOrEmpty(extra) ? "" : extra + " ") + "\"" + target.Replace("\"", "\\\"") + "\"";
+        psi.UseShellExecute = false;
+        try
+        {
+            Process.Start(psi);
+        }
+        catch
+        {
+            if (listener != null) listener.Stop();
+            return 1;
+        }
+        if (listener != null)
+        {
+            MuxMode = mux;
+            ServeMaster(listener, masterSlug);
+        }
+        KillMux();
+        return 0;
+    }
+
+    static readonly object MasterLock = new object();
+    static string LastMaster;
+    static DateTime LastMasterAt = DateTime.UtcNow;
+
+    // Serve the rewritten master on loopback until GridPlayer has been gone and
+    // idle for a while. The master is rebuilt with a fresh token when asked again
+    // after a while (GridPlayer reloads a stalled stream by asking again).
+    static void ServeMaster(TcpListener listener, string slug)
+    {
+        DateTime started = DateTime.UtcNow;
+        DateTime lastRequest = DateTime.UtcNow;
+        try
+        {
+            while (true)
+            {
+                if (listener.Pending())
+                {
+                    TcpClient c = listener.AcceptTcpClient();
+                    lastRequest = DateTime.UtcNow;
+                    ThreadPool.QueueUserWorkItem(delegate { HandleClient(c, slug); });
+                    continue;
+                }
+                Thread.Sleep(150);
+                double idle = (DateTime.UtcNow - lastRequest).TotalSeconds;
+                if (MuxClients() > 0) idle = 0;
+                MuxMaintain();
+                double age = (DateTime.UtcNow - started).TotalHours;
+                if (age > 8) break;
+                if (idle > 180 && Process.GetProcessesByName("GridPlayer").Length == 0) break;
+            }
+        }
+        catch { }
+        finally
+        {
+            try { listener.Stop(); } catch { }
+        }
+    }
+
+    static void HandleClient(TcpClient c, string slug)
+    {
+        try
+        {
+            using (c)
+            {
+                c.ReceiveTimeout = 4000;
+                c.SendTimeout = 4000;
+                NetworkStream ns = c.GetStream();
+                var buf = new byte[4096];
+                var head = new StringBuilder();
+                while (head.Length < 16384 && head.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                {
+                    int n = ns.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    head.Append(Encoding.ASCII.GetString(buf, 0, n));
+                }
+                string first = head.ToString().Split('\n')[0];
+                bool isHead = first.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+                bool isGet = first.StartsWith("GET ", StringComparison.OrdinalIgnoreCase);
+                if (ScMode)
+                {
+                    ScHandle(ns, first, isHead, isGet);
+                    return;
+                }
+                if (MuxMode)
+                {
+                    ServeMux(c, ns, slug, isHead, isGet);
+                    return;
+                }
+                byte[] body = new byte[0];
+                string status = "200 OK";
+                if (!isGet && !isHead) status = "405 Method Not Allowed";
+                else body = Encoding.UTF8.GetBytes(CurrentMaster(slug));
+                string hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " +
+                             body.Length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+                byte[] h = Encoding.ASCII.GetBytes(hdr);
+                ns.Write(h, 0, h.Length);
+                if (!isHead && body.Length > 0) ns.Write(body, 0, body.Length);
+                ns.Flush();
+            }
+        }
+        catch { }
+    }
+
+    static string CurrentMaster(string slug)
+    {
+        lock (MasterLock)
+        {
+            if (!string.IsNullOrEmpty(slug) && (DateTime.UtcNow - LastMasterAt).TotalSeconds > 25)
+            {
+                string keep = LastMaster;
+                try
+                {
+                    string fresh = RefreshChaturbateToken(slug);
+                    if (!string.IsNullOrEmpty(fresh) && TryRewriteTokenMaster(fresh, slug) != null)
+                        LastMasterAt = DateTime.UtcNow;     // LastMaster updated by the call
+                    else
+                        LastMaster = keep;
+                }
+                catch { LastMaster = keep; }
+            }
+            return LastMaster ?? "";
+        }
+    }
+
+
+
+    // ---- Stripchat / xhamsterlive (Mouflon v2) ----
+    // The master playlist is public. Variant playlists need psch=v2&pkey=<key
+    // from the master's #EXT-X-MOUFLON:PSCH lines>, and then list placeholder
+    // segment URLs (".../media.mp4"); the real URL is in the preceding
+    // #EXT-X-MOUFLON:URI line, with its filename token obfuscated: reversed
+    // base64, XOR-ed with sha256(pdkey), where pdkey belongs to the pkey (the
+    // pairs ship in the site's player JS; they are listed here). The media
+    // itself is plain fMP4. This serves a master of every variant (best first)
+    // plus a rewritten media playlist per variant, so GridPlayer's quality
+    // menu can list them. Segments are fetched by GridPlayer from the CDN.
+    static bool ScMode;
+    static int ScPort;
+    static string ScId;
+    static string ScSite = "stripchat";   // "stripchat" or "xhamsterlive"
+    static string ScRoom;                 // room slug, or numeric id if unknown
+    static string ScPageUrl;              // https://stripchat.com/<room>, if known
+    static string ScMasterUrl;       // may be null (only a variant URL known)
+    static string ScPkey;
+    static readonly object ScLock = new object();
+    class ScVar
+    {
+        public string Inf;
+        public string Url;
+        public long Bw;
+    }
+    static readonly List<ScVar> ScVars = new List<ScVar>();
+
+    static readonly string[,] ScKeys = {
+        { "Zokee2OhPh9kugh4", "Quean4cai9boJa5a" },
+        { "Zeechoej4aleeshi", "ubahjae7goPoodi6" },
+        { "Ook7quaiNgiyuhai", "EQueeGh2kaewa3ch" },
+        { "Fq6m2TO2ZeBkRPm9", "xb6di1NF9EFXHUwb" },
+        { "GrRncsoByZmsiT6L", "NigHYyOD9l4rvAEb" },
+        { "1Dzcc6OjP73LKbtI", "Y64UVwX5RrIWnOLp" },
+        { "N2oLovTIXb0o28Uj", "ABE7Sj8jh3oPM2ae" },
+        { "NTK9aqcLmNFMWrpQ", "tOcYOap4Ty1l9Jzb" },
+        { "7uUnbD0jMCB9GH32", "lzCQ6QBTnLpB0zMF" },
+        { "Ohi7eTRBpkAuML0l", "kExe29N2sLFrHGqu" },
+        { "OLzu7QlySkG2fVRn", "CsovScFH9VirSJ4Z" }
+    };
+    static readonly Dictionary<string, string> ScGoodPd = new Dictionary<string, string>();
+
+    static string ScPdKey(string pkey)
+    {
+        for (int i = 0; i < ScKeys.GetLength(0); i++)
+            if (ScKeys[i, 0] == pkey) return ScKeys[i, 1];
+        return null;
+    }
+
+    static bool ScDetect(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        if (Regex.IsMatch(url, @"^https?://[a-z0-9.-]*\.doppiocdn\d*\.[a-z]+/(hls/\d+/master/[^?#]*\.m3u8|[^/?#]+/\d+/[^?#]*\.m3u8)", RegexOptions.IgnoreCase))
+            return true;
+        return ScRoomFromUrl(url) != null;
+    }
+
+    // stripchat.com/<room> or xhamsterlive.com/<room> (one path segment).
+    static string ScRoomFromUrl(string url)
+    {
+        try
+        {
+            var u = new Uri(url);
+            if (!(u.Scheme == "http" || u.Scheme == "https")) return null;
+            string host = (u.Host ?? "").ToLowerInvariant();
+            if (!(host == "stripchat.com" || host.EndsWith(".stripchat.com") ||
+                  host == "xhamsterlive.com" || host.EndsWith(".xhamsterlive.com")))
+                return null;
+            string path = (u.AbsolutePath ?? "").Trim('/');
+            if (path.Length == 0 || path.IndexOf('/') >= 0) return null;
+            if (!Regex.IsMatch(path, @"^[A-Za-z0-9_.%-]{2,80}$")) return null;
+            return Uri.UnescapeDataString(path);
+        }
+        catch { return null; }
+    }
+
+    static string ScSiteFromUrl(string url)
+    {
+        try
+        {
+            string host = new Uri(url).Host.ToLowerInvariant();
+            if (host == "xhamsterlive.com" || host.EndsWith(".xhamsterlive.com")) return "xhamsterlive";
+        }
+        catch { }
+        return "stripchat";
+    }
+
+    static string ScPathSegment(string s)
+    {
+        if (string.IsNullOrEmpty(s)) s = "room";
+        s = s.Replace("/", "").Replace("\\", "");
+        if (s.Length > 80) s = s.Substring(0, 80);
+        return Uri.EscapeDataString(s);
+    }
+
+    static string ScLoopbackPath()
+    {
+        string room = !string.IsNullOrEmpty(ScRoom) ? ScRoom : (ScId ?? "room");
+        return ScSite + "/" + ScPathSegment(room) + ".m3u8";
+    }
+
+    static string ScQuoteHls(string v)
+    {
+        return "\"" + (v ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    }
+
+    static void ScSetSource(string pageUrl)
+    {
+        if (string.IsNullOrEmpty(pageUrl)) return;
+        ScPageUrl = pageUrl;
+        string room = ScRoomFromUrl(pageUrl);
+        if (!string.IsNullOrEmpty(room)) ScRoom = room;
+        ScSite = ScSiteFromUrl(pageUrl);
+    }
+
+    static string ScHttpGet(string url, out int code)
+    {
+        code = 0;
+        try
+        {
+            EnsureTls();
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = 10000;
+            req.ReadWriteTimeout = 10000;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+            req.Accept = "text/html,application/xhtml+xml,application/vnd.apple.mpegurl,*/*;q=0.8";
+            req.AllowAutoRedirect = true;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                code = (int)resp.StatusCode;
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    return sr.ReadToEnd();
+            }
+        }
+        catch (WebException we)
+        {
+            var r = we.Response as HttpWebResponse;
+            if (r != null) code = (int)r.StatusCode;
+            return null;
+        }
+        catch { return null; }
+    }
+
+    // Parse a master: every variant, best (highest BANDWIDTH) first, plus a usable pkey.
+    static bool ScParseMaster(string masterUrl, string body)
+    {
+        if (string.IsNullOrEmpty(body) || body.IndexOf("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase) < 0) return false;
+        string[] lines = body.Replace("\r\n", "\n").Split('\n');
+        string pkey = null;
+        var found = new List<ScVar>();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string l = lines[i];
+            var pm = Regex.Match(l, @"^#EXT-X-MOUFLON:PSCH:v2:(\S+)");
+            if (pm.Success && pkey == null && ScPdKey(pm.Groups[1].Value) != null) pkey = pm.Groups[1].Value;
+            if (!l.StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase)) continue;
+            if (i + 1 >= lines.Length || lines[i + 1].Trim().Length == 0 || lines[i + 1].StartsWith("#")) continue;
+            var bm = Regex.Match(l, @"(?<![A-Za-z-])BANDWIDTH=(\d+)", RegexOptions.IgnoreCase);
+            long bw = bm.Success ? long.Parse(bm.Groups[1].Value) : 0;
+            found.Add(new ScVar {
+                Inf = l,
+                Url = StripPsch(MakeAbsolute(new Uri(masterUrl), lines[i + 1].Trim())),
+                Bw = bw
+            });
+        }
+        if (found.Count == 0) return false;
+        found.Sort(delegate(ScVar a, ScVar b) { return b.Bw.CompareTo(a.Bw); });
+        lock (ScLock)
+        {
+            ScVars.Clear();
+            ScVars.AddRange(found);
+            ScMasterUrl = masterUrl;
+            if (pkey != null) ScPkey = pkey;
+            else if (ScPkey == null) ScPkey = ScKeys[0, 0];
+        }
+        return true;
+    }
+
+    static string ScInfFromUrl(string url)
+    {
+        var m = Regex.Match(url ?? "", @"_(\d+p)\.m3u8", RegexOptions.IgnoreCase);
+        if (m.Success)
+        {
+            string name = m.Groups[1].Value;
+            int h = 0;
+            int.TryParse(name.TrimEnd('p', 'P'), out h);
+            int w = h >= 1080 ? 1920 : h >= 720 ? 1280 : h >= 480 ? 854 : 426;
+            long bw = h >= 1080 ? 6000000L : h >= 720 ? 2500000L : h >= 480 ? 1200000L : 600000L;
+            return "#EXT-X-STREAM-INF:BANDWIDTH=" + bw + ",RESOLUTION=" + w + "x" + h +
+                   ",CODECS=\"avc1.4d401f,mp4a.40.2\",NAME=\"" + name + "\"";
+        }
+        return "#EXT-X-STREAM-INF:BANDWIDTH=5000000,NAME=\"source\"";
+    }
+
+    static string ScBuildMaster()
+    {
+        var sb = new StringBuilder();
+        sb.Append("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        if (!string.IsNullOrEmpty(ScPageUrl))
+        {
+            sb.Append("# source-url: ").Append(ScPageUrl).Append('\n');
+            sb.Append("#EXT-X-SESSION-DATA:DATA-ID=\"com.gridplayer.source-url\",VALUE=")
+              .Append(ScQuoteHls(ScPageUrl)).Append('\n');
+        }
+        lock (ScLock)
+        {
+            for (int i = 0; i < ScVars.Count; i++)
+            {
+                sb.Append(ScVars[i].Inf).Append('\n');
+                sb.Append("http://127.0.0.1:").Append(ScPort).Append("/v").Append(i).Append(".m3u8\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    static string StripPsch(string url)
+    {
+        int qi = url.IndexOf('?');
+        if (qi < 0) return url;
+        var keep = new List<string>();
+        foreach (string x in url.Substring(qi + 1).Split('&'))
+        {
+            if (x.Length == 0) continue;
+            string name = x.Split('=')[0].ToLowerInvariant();
+            if (name == "psch" || name == "pkey" || name == "_hls_msn" || name == "_hls_part" || name == "_hls_skip") continue;
+            // Low-latency playlists add part/preload entries; the standard one is simpler.
+            keep.Add(string.Equals(x, "playlistType=lowLatency", StringComparison.OrdinalIgnoreCase) ? "playlistType=standard" : x);
+        }
+        return url.Substring(0, qi) + (keep.Count > 0 ? "?" + string.Join("&", keep.ToArray()) : "");
+    }
+
+    static bool ScInitFromPage(string pageUrl)
+    {
+        int code;
+        string html = ScHttpGet(pageUrl, out code);
+        if (code != 200 || string.IsNullOrEmpty(html)) return false;
+        var sm = Regex.Match(html, @"""streamName""\s*:\s*""(\d+)""");
+        if (!sm.Success) return false;
+        ScId = sm.Groups[1].Value;
+        var hostM = Regex.Match(html, @"""hlsStreamHost""\s*:\s*""([a-z0-9.-]+)""", RegexOptions.IgnoreCase);
+        string host = hostM.Success ? hostM.Groups[1].Value : "doppiocdn.media";
+        string master = "https://edge-hls." + host + "/hls/" + ScId + "/master/" + ScId + "_auto.m3u8";
+        string body = ScHttpGet(master, out code);
+        return code == 200 && ScParseMaster(master, body);
+    }
+
+    static bool ScInit(string url)
+    {
+        try
+        {
+            ScPageUrl = null;
+            ScSite = "stripchat";
+            ScRoom = null;
+            // Optional: a master/variant URL may carry ?gp_source=<room page>
+            var gsm = Regex.Match(url, @"[?&]gp_source=([^&#]+)", RegexOptions.IgnoreCase);
+            if (gsm.Success)
+            {
+                try { ScSetSource(Uri.UnescapeDataString(gsm.Groups[1].Value)); }
+                catch { }
+                url = Regex.Replace(url, @"([?&])gp_source=[^&#]*&?", "$1").TrimEnd('?', '&');
+            }
+            string roomPage = ScRoomFromUrl(url);
+            if (roomPage != null)
+            {
+                ScSetSource(url.Split('#')[0].TrimEnd('/'));
+                return ScInitFromPage(ScPageUrl);
+            }
+            var idm = Regex.Match(url, @"/(?:hls/)?(\d+)(?:/master)?/", RegexOptions.IgnoreCase);
+            ScId = idm.Success ? idm.Groups[1].Value : "room";
+            if (string.IsNullOrEmpty(ScRoom)) ScRoom = ScId;
+            if (Regex.IsMatch(url, @"/hls/\d+/master/", RegexOptions.IgnoreCase))
+            {
+                int code;
+                string body = ScHttpGet(url, out code);
+                if (code == 200 && ScParseMaster(url, body)) return true;
+                return false;
+            }
+            // A bare variant URL (e.g. sniffed from the page player).
+            string vu = StripPsch(url);
+            ScMasterUrl = null;
+            lock (ScLock)
+            {
+                ScVars.Clear();
+                ScVars.Add(new ScVar { Inf = ScInfFromUrl(vu), Url = vu, Bw = 5000000 });
+            }
+            var pm = Regex.Match(url, @"[?&]pkey=([^&#]+)");
+            var cands = new List<string>();
+            if (pm.Success && ScPdKey(pm.Groups[1].Value) != null) cands.Add(pm.Groups[1].Value);
+            for (int i = 0; i < ScKeys.GetLength(0); i++) cands.Add(ScKeys[i, 0]);
+            foreach (string k in cands)
+            {
+                ScPkey = k;
+                if (ScVariantFetch(0) != null) return true;
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
+    static bool ScRefreshMaster()
+    {
+        string mu = ScMasterUrl;
+        if (mu == null) return false;
+        int code;
+        string body = ScHttpGet(mu, out code);
+        return code == 200 && ScParseMaster(mu, body);
+    }
+
+    static string ScDecodeToken(string enc, string pdkey)
+    {
+        try
+        {
+            char[] a = enc.ToCharArray();
+            Array.Reverse(a);
+            string b64 = new string(a).TrimEnd('=');
+            while (b64.Length % 4 != 0) b64 += "=";
+            byte[] data = Convert.FromBase64String(b64);
+            byte[] key;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                key = sha.ComputeHash(Encoding.UTF8.GetBytes(pdkey));
+            var o = new byte[data.Length];
+            for (int i = 0; i < data.Length; i++) o[i] = (byte)(data[i] ^ key[i % key.Length]);
+            string r = Encoding.ASCII.GetString(o);
+            return Regex.IsMatch(r, @"^[A-Za-z0-9]{6,}$") ? r : null;
+        }
+        catch { return null; }
+    }
+
+    static string ScDecodeUrl(string uri, string pkey)
+    {
+        var m = Regex.Match(uri, @"^(.*_)([A-Za-z0-9+/=]{16,})(_\d+\.[A-Za-z0-9]+(?:\?.*)?)$");
+        if (!m.Success) return uri;           // not obfuscated
+        string enc = m.Groups[2].Value;
+        string pd = ScPdKey(pkey);
+        string plain = pd != null ? ScDecodeToken(enc, pd) : null;
+        if (plain == null)
+        {
+            // Unknown or rotated pkey: try every known pdkey.
+            for (int i = 0; i < ScKeys.GetLength(0) && plain == null; i++)
+                plain = ScDecodeToken(enc, ScKeys[i, 1]);
+        }
+        if (plain == null) return null;
+        return m.Groups[1].Value + plain + m.Groups[3].Value;
+    }
+
+    // Fetch + rewrite the variant playlist at index (0 = best). Null if gone.
+    static string ScVariantFetch(int idx)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            string vu = null, pk;
+            lock (ScLock)
+            {
+                pk = ScPkey;
+                if (idx >= 0 && idx < ScVars.Count) vu = ScVars[idx].Url;
+            }
+            if (string.IsNullOrEmpty(vu)) return null;
+            string full = vu + (vu.IndexOf('?') >= 0 ? "&" : "?") + "psch=v2&pkey=" + pk;
+            int code;
+            string body = ScHttpGet(full, out code);
+            if (code == 200 && body != null && body.IndexOf("#EXTM3U") >= 0)
+            {
+                string outText = ScRewriteVariant(body, new Uri(vu), pk);
+                if (outText != null) return outText;
+            }
+            // Stale CDN node / key: re-read the master and retry once.
+            if (attempt == 0 && !ScRefreshMaster()) break;
+        }
+        return null;
+    }
+
+    static string ScRewriteVariant(string body, Uri baseUri, string pkey)
+    {
+        var sb = new StringBuilder();
+        string pending = null;
+        bool any = false;
+        foreach (string raw in body.Replace("\r\n", "\n").Split('\n'))
+        {
+            string l = raw.TrimEnd();
+            if (l.StartsWith("#EXT-X-MOUFLON:URI:", StringComparison.OrdinalIgnoreCase))
+            {
+                pending = ScDecodeUrl(l.Substring("#EXT-X-MOUFLON:URI:".Length), pkey);
+                if (pending == null) return null;
+                continue;
+            }
+            if (l.StartsWith("#EXT-X-MOUFLON", StringComparison.OrdinalIgnoreCase)) continue;
+            if (l.StartsWith("#EXT-X-PART", StringComparison.OrdinalIgnoreCase) ||
+                l.StartsWith("#EXT-X-PRELOAD-HINT", StringComparison.OrdinalIgnoreCase) ||
+                l.StartsWith("#EXT-X-SERVER-CONTROL", StringComparison.OrdinalIgnoreCase) ||
+                l.StartsWith("#EXT-X-RENDITION-REPORT", StringComparison.OrdinalIgnoreCase)) continue;
+            if (l.Length == 0) continue;
+            if (l.StartsWith("#"))
+            {
+                sb.Append(Regex.Replace(l, @"URI=""([^""]+)""",
+                    m => "URI=\"" + MakeAbsolute(baseUri, m.Groups[1].Value) + "\"")).Append('\n');
+                continue;
+            }
+            if (pending != null) { sb.Append(pending).Append('\n'); pending = null; any = true; }
+            else if (!l.EndsWith("/media.mp4", StringComparison.OrdinalIgnoreCase))
+            { sb.Append(MakeAbsolute(baseUri, l)).Append('\n'); any = true; }
+        }
+        return any ? sb.ToString() : null;
+    }
+
+    static void ScHandle(NetworkStream ns, string first, bool isHead, bool isGet)
+    {
+        byte[] body = new byte[0];
+        string status = "200 OK";
+        if (!isGet && !isHead) status = "405 Method Not Allowed";
+        else
+        {
+            string path = "";
+            var pm = Regex.Match(first, @"^[A-Z]+\s+(\S+)");
+            if (pm.Success) path = pm.Groups[1].Value;
+            var vm = Regex.Match(path, @"^/v(\d+)\.m3u8", RegexOptions.IgnoreCase);
+            if (vm.Success || path.StartsWith("/v.m3u8", StringComparison.OrdinalIgnoreCase))
+            {
+                int idx = vm.Success ? int.Parse(vm.Groups[1].Value) : 0;
+                string v = ScVariantFetch(idx);
+                if (v == null) status = "404 Not Found";
+                else body = Encoding.UTF8.GetBytes(v);
+            }
+            else
+            {
+                body = Encoding.UTF8.GetBytes(ScBuildMaster());
+            }
+        }
+        string hdr = "HTTP/1.1 " + status + "\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " +
+                     body.Length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        byte[] h = Encoding.ASCII.GetBytes(hdr);
+        ns.Write(h, 0, h.Length);
+        if (!isHead && body.Length > 0) ns.Write(body, 0, body.Length);
+        ns.Flush();
+    }
+
+    // ---- ffmpeg mux: one MPEG-TS stream from the demuxed audio + video renditions ----
+    static bool MuxMode;
+    static string FfmpegPath;
+    static readonly object MuxLock = new object();
+    static Process MuxProc;
+    static readonly List<MuxClient> MuxList = new List<MuxClient>();
+    static DateTime MuxNoClientSince = DateTime.UtcNow;
+
+    class MuxClient
+    {
+        public readonly Queue<byte[]> Q = new Queue<byte[]>();
+        public long Bytes;
+        public bool Closed;
+        public readonly object L = new object();
+    }
+
+    static string FindFfmpeg()
+    {
+        try
+        {
+            string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string d in path.Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(d)) continue;
+                try
+                {
+                    string f = Path.Combine(d.Trim().Trim('"'), "ffmpeg.exe");
+                    if (File.Exists(f)) return f;
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    // True when the master has a separate audio rendition (EXT-X-MEDIA TYPE=AUDIO with URI).
+    static bool MasterIsDemuxed(string master)
+    {
+        return !string.IsNullOrEmpty(master) &&
+               Regex.IsMatch(master, @"#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI=", RegexOptions.IgnoreCase);
+    }
+
+    static int MuxClients()
+    {
+        lock (MuxLock) return MuxList.Count;
+    }
+
+    static void KillMux()
+    {
+        lock (MuxLock)
+        {
+            try { if (MuxProc != null && !MuxProc.HasExited) MuxProc.Kill(); } catch { }
+            MuxProc = null;
+        }
+    }
+
+    // Stop ffmpeg when nobody has been listening for a while (GridPlayer closed).
+    static void MuxMaintain()
+    {
+        lock (MuxLock)
+        {
+            if (MuxList.Count > 0) { MuxNoClientSince = DateTime.UtcNow; return; }
+            if (MuxProc != null && (DateTime.UtcNow - MuxNoClientSince).TotalSeconds > 20)
+            {
+                try { if (!MuxProc.HasExited) MuxProc.Kill(); } catch { }
+                MuxProc = null;
+            }
+        }
+    }
+
+    // Start ffmpeg (if not running) on the current master, written to a private file.
+    static void EnsureMux(string slug)
+    {
+        lock (MuxLock)
+        {
+            if (MuxProc != null)
+            {
+                bool dead = true;
+                try { dead = MuxProc.HasExited; } catch { }
+                if (!dead) return;
+                MuxProc = null;
+            }
+            string master = CurrentMaster(slug);
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, SafeFileSlug(slug) + "-mux.m3u8");
+            File.WriteAllText(file, master, new UTF8Encoding(false));
+
+            var psi = new ProcessStartInfo();
+            psi.FileName = FfmpegPath;
+            psi.Arguments = "-hide_banner -loglevel error -nostdin -protocol_whitelist file,http,https,tcp,tls,crypto " +
+                            "-fflags +genpts -live_start_index -2 -i \"" + file + "\" " +
+                            "-map 0:v:0 -map 0:a:0? -c copy -f mpegts -mpegts_flags +resend_headers -flush_packets 1 pipe:1";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            Process p = Process.Start(psi);
+            MuxProc = p;
+            MuxNoClientSince = DateTime.UtcNow;
+            ThreadPool.QueueUserWorkItem(delegate { MuxPump(p); });
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { while (p.StandardError.ReadLine() != null) { } } catch { }
+            });
+        }
+    }
+
+    // Read ffmpeg's stdout and hand each chunk to every connected client.
+    static void MuxPump(Process p)
+    {
+        var buf = new byte[65536];
+        try
+        {
+            Stream o = p.StandardOutput.BaseStream;
+            while (true)
+            {
+                int n = o.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                var chunk = new byte[n];
+                Buffer.BlockCopy(buf, 0, chunk, 0, n);
+                lock (MuxLock)
+                {
+                    foreach (MuxClient c in MuxList)
+                    {
+                        lock (c.L)
+                        {
+                            if (c.Closed) continue;
+                            if (c.Bytes > 64 * 1024 * 1024) { c.Closed = true; Monitor.PulseAll(c.L); continue; }  // client stuck
+                            c.Q.Enqueue(chunk);
+                            c.Bytes += n;
+                            Monitor.PulseAll(c.L);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        // ffmpeg ended: close the clients; GridPlayer reconnects and gets a fresh run.
+        lock (MuxLock)
+        {
+            if (object.ReferenceEquals(MuxProc, p)) MuxProc = null;
+            foreach (MuxClient c in MuxList)
+                lock (c.L) { c.Closed = true; Monitor.PulseAll(c.L); }
+        }
+    }
+
+    static void ServeMux(TcpClient tc, NetworkStream ns, string slug, bool isHead, bool isGet)
+    {
+        if (!isHead && !isGet)
+        {
+            byte[] bad = Encoding.ASCII.GetBytes("HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+            ns.Write(bad, 0, bad.Length);
+            return;
+        }
+        string hdr = "HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        byte[] h = Encoding.ASCII.GetBytes(hdr);
+        ns.Write(h, 0, h.Length);
+        ns.Flush();
+        if (isHead) return;
+
+        tc.SendTimeout = 15000;
+        var client = new MuxClient();
+        lock (MuxLock) MuxList.Add(client);
+        try
+        {
+            EnsureMux(slug);
+            while (true)
+            {
+                byte[] chunk = null;
+                lock (client.L)
+                {
+                    while (client.Q.Count == 0 && !client.Closed)
+                        Monitor.Wait(client.L, 1000);
+                    if (client.Q.Count > 0)
+                    {
+                        chunk = client.Q.Dequeue();
+                        client.Bytes -= chunk.Length;
+                    }
+                    else if (client.Closed) break;
+                }
+                if (chunk != null) ns.Write(chunk, 0, chunk.Length);
+            }
+        }
+        catch { }
+        finally
+        {
+            lock (MuxLock)
+            {
+                MuxList.Remove(client);
+                if (MuxList.Count == 0) MuxNoClientSince = DateTime.UtcNow;
+            }
+        }
+    }
+
+    static bool IsTokenMaster(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        if (!(url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+              url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        if (url.IndexOf(".m3u8", StringComparison.OrdinalIgnoreCase) < 0) return false;
+        return Regex.IsMatch(url, @"[?&]token=", RegexOptions.IgnoreCase);
+    }
+
+    static bool IsMmcdnHost(string url)
+    {
+        try
+        {
+            var host = new Uri(url).Host;
+            if (string.IsNullOrEmpty(host)) return false;
+            host = host.ToLowerInvariant();
+            return host == "mmcdn.com" || host.EndsWith(".mmcdn.com");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // From https://edge….mmcdn.com/v1/edge/streams/origin.<slug>.<id>/…
+    // Returns the room slug, or null. Never a generic path segment like "livesession".
+    static string MmcdnSlug(string url)
+    {
+        if (string.IsNullOrEmpty(url) || !IsMmcdnHost(url)) return null;
+        string path;
+        try { path = new Uri(url).AbsolutePath; }
+        catch { path = url; }
+        var m = Regex.Match(path, @"/origin\.([A-Za-z0-9_]{2,40})\.[A-Za-z0-9]{8,}(?:/|$)", RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        string slug = m.Groups[1].Value;
+        foreach (string bad in ReservedSlugs)
+        {
+            if (string.Equals(slug, bad, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+        return slug;
+    }
+
+    static string SafeFileSlug(string slug)
+    {
+        if (string.IsNullOrEmpty(slug)) return "stream";
+        string safe = Regex.Replace(slug, @"[^A-Za-z0-9_.-]", "_");
+        if (safe.Length > 60) safe = safe.Substring(0, 60);
+        if (string.IsNullOrEmpty(safe)) return "stream";
+        foreach (string bad in ReservedSlugs)
+        {
+            if (string.Equals(safe, bad, StringComparison.OrdinalIgnoreCase))
+                return "stream";
+        }
+        return safe;
+    }
+
+    static void EnsureTls()
+    {
+        try
+        {
+            SecurityProtocolType tls = SecurityProtocolType.Tls12;
+            try { tls |= (SecurityProtocolType)0x3000; } catch { }
+            ServicePointManager.SecurityProtocol = tls;
+        }
+        catch { }
+    }
+
+    static string MakeAbsolute(Uri baseUri, string rel)
+    {
+        if (string.IsNullOrEmpty(rel)) return rel;
+        if (Regex.IsMatch(rel, @"^(data:|[a-z][a-z0-9+\-.]*:)", RegexOptions.IgnoreCase))
+            return rel;
+        try { return new Uri(baseUri, rel).AbsoluteUri; }
+        catch { return rel; }
+    }
+
+    // POST get_edge_hls_url_ajax for a fresh single-use token URL. Null if
+    // the room is offline/private or the request fails.
+    static string RefreshChaturbateToken(string slug)
+    {
+        try
+        {
+            EnsureTls();
+            var req = (HttpWebRequest)WebRequest.Create(AjaxUrl);
+            req.Method = "POST";
+            req.Timeout = 10000;
+            req.ReadWriteTimeout = 10000;
+            req.ContentType = "application/x-www-form-urlencoded";
+            req.Accept = "application/json";
+            req.UserAgent = "Mozilla/5.0";
+            req.Headers["X-Requested-With"] = "XMLHttpRequest";
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            byte[] data = Encoding.UTF8.GetBytes("room_slug=" + Uri.EscapeDataString(slug));
+            req.ContentLength = data.Length;
+            using (var s = req.GetRequestStream())
+                s.Write(data, 0, data.Length);
+            string json;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                int code = (int)resp.StatusCode;
+                if (code < 200 || code >= 300) return null;
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    json = sr.ReadToEnd();
+            }
+            if (string.IsNullOrEmpty(json)) return null;
+            var sm = Regex.Match(json, @"""success""\s*:\s*(true|false)", RegexOptions.IgnoreCase);
+            var um = Regex.Match(json, @"""url""\s*:\s*""((?:\\.|[^""])*)""");
+            string fresh = um.Success ? Regex.Unescape(um.Groups[1].Value).Replace("\\/", "/") : "";
+            if (sm.Success && sm.Groups[1].Value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (string.IsNullOrEmpty(fresh) ||
+                !(fresh.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                  fresh.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                return null;
+            return fresh;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Fetch a single-use token master once, rewrite relative URIs to absolute,
+    // and save it under %TEMP%\GridPlayer\<slug>.m3u8. Returns the path, or
+    // null on any failure (403, no STREAM-INF, network).
+    static string TryRewriteTokenMaster(string url, string slug)
+    {
+        try
+        {
+            EnsureTls();
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = 10000;
+            req.ReadWriteTimeout = 10000;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.UserAgent = "Mozilla/5.0";
+            req.AllowAutoRedirect = true;
+
+            string body;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                int code = (int)resp.StatusCode;
+                if (code < 200 || code >= 300) return null;
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    body = sr.ReadToEnd();
+            }
+            if (string.IsNullOrEmpty(body) ||
+                body.IndexOf("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase) < 0)
+                return null;
+
+            var baseUri = new Uri(url);
+            var sb = new StringBuilder();
+            string[] lines = body.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            foreach (string line in lines)
+            {
+                if (line.StartsWith("#"))
+                {
+                    sb.Append(Regex.Replace(line, @"URI=""([^""]+)""",
+                        m => "URI=\"" + MakeAbsolute(baseUri, m.Groups[1].Value) + "\""));
+                }
+                else if (line.Trim().Length > 0)
+                {
+                    sb.Append(MakeAbsolute(baseUri, line.Trim()));
+                }
+                else
+                {
+                    sb.Append(line);
+                }
+                sb.Append('\n');
+            }
+
+            // Keep only the best variant (+ its audio rendition): with several
+            // variants VLC starts on the smallest one, then switches up and
+            // re-creates the video output, which GridPlayer lays out wrongly.
+            string outText = KeepBestVariant(sb.ToString());
+
+            if (string.IsNullOrEmpty(slug))
+                slug = MmcdnSlug(url);
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");
+            File.WriteAllText(path, outText, new UTF8Encoding(false));
+            lock (MasterLock) { LastMaster = outText; LastMasterAt = DateTime.UtcNow; }
+            return path;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+    // Reduce a master playlist to its highest-BANDWIDTH variant and the one
+    // audio rendition of that variant's AUDIO group. Returns the input
+    // unchanged if anything looks odd.
+    static string KeepBestVariant(string text)
+    {
+        try
+        {
+            string[] lines = text.Replace("\r\n", "\n").Split('\n');
+            long bestBw = -1;
+            int bestIdx = -1;
+            for (int i = 0; i + 1 < lines.Length; i++)
+            {
+                if (!lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase)) continue;
+                var bm = Regex.Match(lines[i], @"(?<![A-Za-z-])BANDWIDTH=(\d+)", RegexOptions.IgnoreCase);
+                long bw = bm.Success ? long.Parse(bm.Groups[1].Value) : 0;
+                if (bw > bestBw && lines[i + 1].Trim().Length > 0 && !lines[i + 1].StartsWith("#"))
+                {
+                    bestBw = bw;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) return text;
+
+            var gm = Regex.Match(lines[bestIdx], @"AUDIO=""([^""]*)""", RegexOptions.IgnoreCase);
+            string group = gm.Success ? gm.Groups[1].Value : null;
+
+            var sb = new StringBuilder();
+            sb.Append("#EXTM3U\n");
+            foreach (string l in lines)
+            {
+                if (l.StartsWith("#EXT-X-VERSION", StringComparison.OrdinalIgnoreCase) ||
+                    l.StartsWith("#EXT-X-INDEPENDENT-SEGMENTS", StringComparison.OrdinalIgnoreCase))
+                    sb.Append(l).Append('\n');
+            }
+            if (group != null)
+            {
+                string pick = null;
+                foreach (string l in lines)
+                {
+                    if (!l.StartsWith("#EXT-X-MEDIA", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!Regex.IsMatch(l, @"TYPE=AUDIO", RegexOptions.IgnoreCase)) continue;
+                    if (!Regex.IsMatch(l, @"GROUP-ID=""" + Regex.Escape(group) + @"""", RegexOptions.IgnoreCase)) continue;
+                    if (pick == null || (Regex.IsMatch(l, @"DEFAULT=YES", RegexOptions.IgnoreCase) &&
+                                         !Regex.IsMatch(pick, @"DEFAULT=YES", RegexOptions.IgnoreCase)))
+                        pick = l;
+                }
+                if (pick == null) return text;
+                sb.Append(pick).Append('\n');
+            }
+            sb.Append(lines[bestIdx]).Append('\n');
+            sb.Append(lines[bestIdx + 1].Trim()).Append('\n');
+            return sb.ToString();
+        }
+        catch
+        {
+            return text;
+        }
+    }
+}

@@ -1,0 +1,14 @@
+# Built binaries (download GridPlayerOpen.exe from Releases, or build from local/GridPlayerOpen.cs)
+*.exe
+*.exe.old
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
