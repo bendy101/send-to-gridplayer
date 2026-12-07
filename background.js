@@ -831,6 +831,182 @@ async function resolveStripchatRoom(room) {
 }
 
 
+// ---------- xHamster video pages: yt-dlp broken -> use the page's HLS master ----------
+// Since 2026-12-07 yt-dlp's XHamster extractor fails ("Skipping format ...:
+// invalid ciphertext", then "No video formats found"): xHamster changed how
+// its stream URLs are scrambled. The video page HTML still carries the HLS
+// master the browser preloads:
+//   <link rel="preload" href="https://video-nss.xhcdn.com/<sig>,<exp>/media=hls4/multi=.../_TPL_.av1.mp4.m3u8" as="fetch">
+// The same master with _TPL_.h264.mp4.m3u8 lists the H.264 renditions
+// (MPEG-TS, H.264 + AAC), which is the safer codec for GridPlayer. Both play
+// without a Referer. xHamsterLive (cams, Stripchat platform) is not matched.
+const XH_VIDEO_HOST = /(^|\.)(xhamster\.(?:com|one|desi)|xhms\.pro|xhamster\d+\.(?:com|desi)|xhday\.com|xhvid\.com)$/i;
+
+// -> video id (lower case) for an xHamster VIDEO page, else null.
+function xhamsterVideoId(url) {
+  let u;
+  try { u = new URL(url); } catch (e) { return null; }
+  if (!/^https?:$/.test(u.protocol) || !XH_VIDEO_HOST.test(u.hostname)) return null;
+  let m = /^\/videos\/(?:[^/]*-)?([a-z0-9]+)\/?$/i.exec(u.pathname);
+  if (m) return m[1].toLowerCase();
+  m = /^\/movies\/([a-z0-9]+)\/[^/]*\.html$/i.exec(u.pathname);
+  if (m) return m[1].toLowerCase();
+  return null;
+}
+
+// yt-dlp / Streamlink pages that are currently broken and should be replaced
+// by the stream the browser itself plays (or that the page advertises).
+function isBrokenYtdlpPage(url) {
+  return !!xhamsterVideoId(url);
+}
+
+const XH_CDN_HOST = /(^|\.)(xhcdn\.com|ahcdn\.com)$/i;
+// .../media=hls4/multi=.../<a>/<b>/<c>/<quality|_TPL_>.<codec>.mp4.m3u8
+const XH_HLS_FILE = /^(.*\/)(\d{3,4}p|_TPL_)\.(av1|h264)\.mp4\.m3u8$/i;
+
+function xhHlsParts(url) {
+  let u;
+  try { u = new URL(url); } catch (e) { return null; }
+  if (!XH_CDN_HOST.test(u.hostname)) return null;
+  if (/\/prerolls?\//i.test(u.pathname) || /\/preview/i.test(u.pathname)) return null;
+  if (!/\/media=hls\d*\//i.test(u.pathname)) return null;
+  const m = XH_HLS_FILE.exec(u.pathname);
+  if (!m) return null;
+  return { dir: u.origin + m[1], quality: m[2].toLowerCase(), codec: m[3].toLowerCase() };
+}
+
+function xhMasterUrl(dir, codec) {
+  return dir + '_TPL_.' + codec + '.mp4.m3u8';
+}
+
+
+function decodeHtmlAttr(s) {
+  return String(s || '').replace(/&amp;/g, '&').replace(/&#38;/g, '&');
+}
+
+// -> { masters: [hls master urls], mp4s: [noscript progressive mp4 urls] }
+function xhStreamsFromHtml(html) {
+  const out = { masters: [], mp4s: [] };
+  if (!html) return out;
+  const linkRe = /<link\b[^>]*\brel=["']?preload["']?[^>]*>/gi;
+  let m;
+  while ((m = linkRe.exec(html))) {
+    const h = /\bhref=["']([^"']+)["']/i.exec(m[0]);
+    if (!h) continue;
+    const url = decodeHtmlAttr(h[1]);
+    const parts = xhHlsParts(url);
+    if (parts && !out.masters.includes(url)) out.masters.push(url);
+  }
+  // Any other plain master in the HTML (attribute order differs).
+  const anyRe = /https?:\/\/[a-z0-9.-]*(?:xhcdn|ahcdn)\.com\/[^\s"'<>\\]*\/_TPL_\.(?:av1|h264)\.mp4\.m3u8/gi;
+  while ((m = anyRe.exec(html))) {
+    const url = decodeHtmlAttr(m[0]);
+    if (xhHlsParts(url) && !out.masters.includes(url)) out.masters.push(url);
+  }
+  for (const n of html.match(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi) || []) {
+    const mp4Re = /https?:\/\/[a-z0-9.-]*(?:xhcdn|ahcdn)\.com\/[^\s"'<>\\]*\/(\d{3,4})p\.h264\.mp4/gi;
+    let k;
+    while ((k = mp4Re.exec(n))) {
+      const url = decodeHtmlAttr(k[0]);
+      if (!out.mp4s.some((x) => x.url === url)) out.mp4s.push({ url, height: +k[1] });
+    }
+  }
+  out.mp4s.sort((a, b) => b.height - a.height);
+  return out;
+}
+
+async function fetchTextWithTimeout(url, ms, opts) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, Object.assign({ signal: ctl.signal, redirect: 'follow' }, opts || {}));
+    if (!r.ok) return null;
+    return await r.text();
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function xhIsMasterPlaylist(url) {
+  const txt = await fetchTextWithTimeout(url, 4000, { credentials: 'omit' });
+  return !!txt && /#EXT-X-STREAM-INF/i.test(txt);
+}
+
+// Prefer the H.264 master (same path, codec swapped); fall back to the
+// advertised (AV1) master.
+async function xhPreferH264Master(masterUrl) {
+  const parts = xhHlsParts(masterUrl);
+  if (!parts) return null;
+  const h264 = xhMasterUrl(parts.dir, 'h264');
+  if (await xhIsMasterPlaylist(h264)) return h264;
+  const orig = xhMasterUrl(parts.dir, parts.codec);
+  if (orig !== h264 && await xhIsMasterPlaylist(orig)) return orig;
+  return null;
+}
+
+// Sniffed HLS playlists in this tab that belong to xHamster's own player
+// (not preroll ads). Only used when the tab itself is the video page.
+function xhSniffedMasters(list) {
+  const out = [];
+  for (const s of (list || []).slice().sort((a, b) => b.time - a.time)) {
+    if (s.type !== 'hls') continue;
+    const parts = xhHlsParts(s.url);
+    if (!parts) continue;
+    const master = xhMasterUrl(parts.dir, parts.codec);
+    if (!out.includes(master)) out.push(master);
+  }
+  return out;
+}
+
+// -> { url, kind } | null
+async function resolveXhamsterVideo(pageUrl, tab) {
+  const candidates = [];
+  const mp4s = [];
+
+  // 1. Fetch the video page itself: its preload link is always for THIS
+  //    video (a sniffed playlist in the tab could be from an earlier video
+  //    if the site navigated without a full reload).
+  const html = await fetchTextWithTimeout(pageUrl, 8000, {
+    credentials: 'include',
+    headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' }
+  });
+  const found = xhStreamsFromHtml(html);
+  for (const h of found.masters) candidates.push(h);
+  for (const x of found.mp4s) mp4s.push(x);
+
+  // 2. Nothing in the fetched HTML: if this tab is that video page, read
+  //    the preload link from the live DOM and the playlists webRequest saw.
+  const sameTab = tab && xhamsterVideoId(tab.url) &&
+    xhamsterVideoId(tab.url) === xhamsterVideoId(pageUrl);
+  if (!candidates.length && sameTab) {
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => Array.from(document.querySelectorAll('link[rel="preload"][href]'))
+          .map((l) => l.href).filter((h) => /_TPL_\.(av1|h264)\.mp4\.m3u8/i.test(h))
+      });
+      for (const row of res || []) {
+        for (const h of (row && row.result) || []) {
+          if (xhHlsParts(h) && !candidates.includes(h)) candidates.push(h);
+        }
+      }
+    } catch (e) { /* no scripting access */ }
+    for (const h of xhSniffedMasters(tabs.get(tab.id))) {
+      if (!candidates.includes(h)) candidates.push(h);
+    }
+  }
+
+  for (const c of candidates) {
+    const best = await xhPreferH264Master(c);
+    if (best) return { url: best, kind: 'hls' };
+  }
+  // 3. Last resort: the progressive MP4 in the page's <noscript> (max 480p).
+  if (mp4s.length) return { url: mp4s[0].url, kind: 'video' };
+  return null;
+}
+
 // ---------- generic fallback: sniff a link in a background tab ----------
 const SNIFF_TIMEOUT_MS = 12000;
 const VIDEO_GRACE_MS = 3000;
@@ -921,6 +1097,21 @@ async function upgradeToStream(resolved, tab) {
   if (site && site.status) {
     out.blocked = `Room is ${site.status}`;
     return out;
+  }
+
+  // Broken yt-dlp site (xHamster videos since 2026-12-07): send the HLS
+  // master from the page instead of the page URL.
+  if (isBrokenYtdlpPage(url)) {
+    let hit = null;
+    try { hit = await resolveXhamsterVideo(url, tab); } catch (e) {
+      console.warn('GridPlayer: xHamster stream lookup failed:', e);
+    }
+    if (hit) {
+      out.url = hit.url;
+      out.kind = hit.kind;
+      return out;
+    }
+    out.note = 'No xHamster stream found, sent page link';
   }
 
   // yt-dlp / Streamlink already know this page: send the URL as-is and do

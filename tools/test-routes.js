@@ -307,3 +307,36 @@ for (const [name, _resolved, route, openUrl] of rows) {
   console.log(name.padEnd(nameW) + '  ' + route.padEnd(routeW) + '  ' + openUrl);
 }
 console.log('all route tests passed');
+
+// ---------- 1.11.5: xHamster video pages -> the page's HLS master ----------
+{
+  const xhStart = bg.indexOf('// ---------- xHamster video pages');
+  const xhEnd = bg.indexOf('// ---------- generic fallback: sniff a link in a background tab');
+  assert(xhStart > 0 && xhEnd > xhStart, 'xHamster block not found');
+  const xctx = { URL, console, chrome: {}, tabs: new Map(), AbortController, setTimeout, clearTimeout, fetch };
+  vm.createContext(xctx);
+  vm.runInContext(bg.slice(xhStart, xhEnd), xctx);
+
+  assert.strictEqual(xctx.xhamsterVideoId('https://xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK'), 'xhfsbik');
+  assert.strictEqual(xctx.xhamsterVideoId('https://ge.xhamster.com/videos/some-clip-xhABCDE'), 'xhabcde');
+  assert.strictEqual(xctx.xhamsterVideoId('https://xhamster46.desi/videos/some-clip-xhABCDE'), 'xhabcde');
+  assert.strictEqual(xctx.xhamsterVideoId('https://xhamsterlive.com/someroom'), null);
+  assert.strictEqual(xctx.xhamsterVideoId('https://xhamster.com/'), null);
+  assert.strictEqual(xctx.xhamsterVideoId('https://xhamster.com/creators/someone'), null);
+  assert.strictEqual(xctx.xhamsterVideoId('https://www.youtube.com/watch?v=dQw4w9wgGcQ'), null);
+
+  const html = '<link rel="preload" href="https://video-nss-a.xhcdn.com/SIG==,1796688000/media=hls4/multi=256x144:144p:,1920x1080:1080p:/025/406/500/_TPL_.av1.mp4.m3u8" as="fetch" crossorigin="true"/>' +
+    '<noscript><video src="https://video7.xhcdn.com/key=K,end=1,limit=3/data=x/speed=0/025/406/500/480p.h264.mp4"></video></noscript>';
+  const found = xctx.xhStreamsFromHtml(html);
+  assert.strictEqual(found.masters.length, 1);
+  assert.ok(found.masters[0].includes('/_TPL_.av1.mp4.m3u8'));
+  assert.strictEqual(found.mp4s.length, 1);
+  assert.strictEqual(found.mp4s[0].height, 480);
+
+  // Preroll ad playlists are not the video.
+  assert.strictEqual(xctx.xhHlsParts('https://video-pr.xhcdn.com/key=K,end=1/data=x/media=hls4/prerolls/Wi/Wi7dYG/format/_TPL_.mp4.m3u8'), null);
+  const variant = xctx.xhHlsParts('https://video-nss-a.xhcdn.com/SIG==,1/media=hls4/multi=x/025/406/500/144p.av1.mp4.m3u8');
+  assert.strictEqual(xctx.xhMasterUrl(variant.dir, 'h264'),
+    'https://video-nss-a.xhcdn.com/SIG==,1/media=hls4/multi=x/025/406/500/_TPL_.h264.mp4.m3u8');
+  console.log('xHamster 1.11.5 parser tests passed');
+}
