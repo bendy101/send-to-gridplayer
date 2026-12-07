@@ -73,6 +73,15 @@ const cases = [
   ['https://stripchat.com/girls', true, false, 'stripchat listing (yt-dlp broad; policy denies)'],
   ['https://www.youtube.com/shorts/abcdefghijk', true, true, 'YouTube short'],
   ['https://www.twitch.tv/pokimane', true, true, 'Twitch channel'],
+  // xHamster video pages (language subdomains, m., query). Listings and /embed/ are not the watch URL.
+  ['https://xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK', true, true, 'xhamster video'],
+  ['https://de.xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK', true, true, 'xhamster video (de.)'],
+  ['https://www.xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK', true, true, 'xhamster video (www)'],
+  ['https://m.xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK', true, true, 'xhamster video (m.)'],
+  ['https://xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK?from=search', true, true, 'xhamster video with query'],
+  ['https://xhamster.com/', false, false, 'xhamster homepage'],
+  ['https://xhamster.com/videos', false, false, 'xhamster videos listing'],
+  ['https://xhamster.com/embed/xhfsBIK', false, false, 'xhamster embed path (not in table)'],
 ];
 
 let failed = 0;

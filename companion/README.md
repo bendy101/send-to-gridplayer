@@ -4,17 +4,18 @@ Install steps are in the top-level [README](../README.md#companion-app). This fo
 
 | Folder | What it is |
 |--------|------------|
-| [windows](windows) | `GridPlayerOpen.exe` and its source, the protocol register/unregister scripts, and a PowerShell/VBScript fallback |
+| [windows](windows) | `GridPlayerOpen.exe` (1.8.1.0) and its source, the protocol register/unregister scripts, and a PowerShell/VBScript fallback |
 | [macos](macos) | AppleScript launcher and register/unregister scripts (untested) |
 | [linux](linux) | Shell launcher, `.desktop` registration, and unregister script |
-| [shared](shared) | Cross-platform Python helpers, copied by the macOS and Linux register scripts |
+| [shared](shared) | Cross-platform Python helpers (`gridplayer-referer.py`, `gridplayer-stripchat.py`, `gridplayer-mux.py`), copied by the macOS and Linux register scripts |
 
-The extension always copies the URL to the clipboard, so the companion is optional except for the sites the playlist helper covers.
+The extension always copies the URL to the clipboard, so the companion is optional except for the sites the playlist helper covers and for media that needs a Referer.
 
 ## What the companion does
 
 - **Plain links:** sites yt-dlp or Streamlink already support are passed to GridPlayer unchanged, so its own resolver plays them and shows its quality menu.
 - **Playlist helper:** one live-stream platform (handled in `windows/GridPlayerOpen.cs` and `shared/gridplayer-stripchat.py`) serves public HLS with obfuscated segment names, which GridPlayer can't play directly. The helper fetches the master playlist, decodes the segment URLs and serves a clean playlist on `http://127.0.0.1:<port>/…`, listing every quality, highest bandwidth first, so GridPlayer's quality menu works. Segments still come straight from the site's CDN, and nothing is written to disk. If the site rotates its playlist keys, the key list in those two files needs updating.
+- **Referer proxy:** some direct media files only play when the request includes the watch-page Referer. GridPlayer does not send one, so the companion serves the file on `http://127.0.0.1:<port>/ref/…` and adds the header (and forwards Range) when fetching from the origin. On Linux/macOS this is `shared/gridplayer-referer.py`. The Windows helper writes a short log to `%TEMP%\GridPlayer\ref-proxy.log`.
 
 ## Opt-in options
 

@@ -21,6 +21,8 @@ chmod +x "$DEST_DIR/gridplayer-mux.py"
 # Stripchat / xhamsterlive loopback playlist helper
 cp "$HERE/../shared/gridplayer-stripchat.py" "$DEST_DIR/gridplayer-stripchat.py"
 chmod +x "$DEST_DIR/gridplayer-stripchat.py"
+cp "$HERE/../shared/gridplayer-referer.py" "$DEST_DIR/gridplayer-referer.py"
+chmod +x "$DEST_DIR/gridplayer-referer.py"
 
 # osacompile does not declare URL schemes: add them to Info.plist.
 "$PB" -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true

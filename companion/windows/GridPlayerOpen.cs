@@ -14,8 +14,8 @@ using System.Collections.Generic;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.7.0.0")]
-[assembly: AssemblyFileVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.8.1.0")]
+[assembly: AssemblyFileVersion("1.8.1.0")]
 
 internal static class Program
 {
@@ -94,6 +94,14 @@ internal static class Program
             }
         }
 
+        string refMedia, refReferer;
+        bool wantRef = RefParse(url, out refMedia, out refReferer);
+        if (wantRef)
+        {
+            url = refMedia;
+            target = refMedia;
+        }
+
         bool sc = false;
         if (!haveMaster && !dryRun && ScDetect(url))
             sc = ScInit(url);
@@ -104,7 +112,14 @@ internal static class Program
             {
                 string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
                 Directory.CreateDirectory(dir);
-                File.WriteAllText(Path.Combine(dir, "dry-run.txt"), target, new UTF8Encoding(false));
+                var dry = new StringBuilder();
+                dry.Append(target);
+                if (wantRef)
+                {
+                    dry.Append("\nreferer=").Append(refReferer);
+                    dry.Append("\nproxy=1");
+                }
+                File.WriteAllText(Path.Combine(dir, "dry-run.txt"), dry.ToString(), new UTF8Encoding(false));
             }
             catch { }
             return 0;
@@ -137,6 +152,26 @@ internal static class Program
                 ScMode = false;
             }
         }
+        else if (wantRef)
+        {
+            try
+            {
+                listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                int rport = ((IPEndPoint)listener.LocalEndpoint).Port;
+                RefMode = true;
+                RefUrl = refMedia;
+                RefReferer = refReferer;
+                target = "http://127.0.0.1:" + rport + "/" + RefLoopbackPath();
+                RefLog("listen " + target + " origin=" + RefUrl + " referer=" + RefReferer);
+            }
+            catch (Exception ex)
+            {
+                listener = null;
+                RefMode = false;
+                RefLog("listen failed: " + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
         else if (haveMaster && LastMaster != null &&
             !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_FILE_MODE"), "1", StringComparison.Ordinal))
         {
@@ -159,18 +194,30 @@ internal static class Program
             }
         }
 
-        var psi = new ProcessStartInfo();
-        psi.FileName = PlayerPath;
-        string extra = Environment.GetEnvironmentVariable("GRIDPLAYER_EXTRA_ARGS");   // e.g. --user-data-dir <dir> (testing)
-        psi.Arguments = (string.IsNullOrEmpty(extra) ? "" : extra + " ") + "\"" + target.Replace("\"", "\\\"") + "\"";
-        psi.UseShellExecute = false;
-        try
+        // GRIDPLAYER_LISTEN_ONLY=1 serves the loopback proxy without launching
+        // GridPlayer (safe to test while a user window is already open).
+        bool listenOnly = string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_LISTEN_ONLY"), "1", StringComparison.Ordinal);
+        if (!listenOnly)
         {
-            Process.Start(psi);
+            var psi = new ProcessStartInfo();
+            psi.FileName = PlayerPath;
+            string extra = Environment.GetEnvironmentVariable("GRIDPLAYER_EXTRA_ARGS");   // e.g. --user-data-dir <dir> (testing)
+            psi.Arguments = (string.IsNullOrEmpty(extra) ? "" : extra + " ") + "\"" + target.Replace("\"", "\\\"") + "\"";
+            psi.UseShellExecute = false;
+            try
+            {
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                RefLog("GridPlayer start failed: " + ex.Message);
+                if (listener != null) listener.Stop();
+                return 1;
+            }
         }
-        catch
+        else if (listener == null)
         {
-            if (listener != null) listener.Stop();
+            RefLog("LISTEN_ONLY but no loopback listener");
             return 1;
         }
         if (listener != null)
@@ -226,8 +273,8 @@ internal static class Program
         {
             using (c)
             {
-                c.ReceiveTimeout = 4000;
-                c.SendTimeout = 4000;
+                c.ReceiveTimeout = RefMode ? 20000 : 4000;
+                c.SendTimeout = RefMode ? 0 : 4000;
                 NetworkStream ns = c.GetStream();
                 var buf = new byte[4096];
                 var head = new StringBuilder();
@@ -240,6 +287,12 @@ internal static class Program
                 string first = head.ToString().Split('\n')[0];
                 bool isHead = first.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
                 bool isGet = first.StartsWith("GET ", StringComparison.OrdinalIgnoreCase);
+                if (RefMode)
+                {
+                    if (RefMode) { try { c.SendTimeout = 0; c.ReceiveTimeout = 0; } catch { } }
+                    RefHandle(ns, head.ToString(), isHead, isGet);
+                    return;
+                }
                 if (ScMode)
                 {
                     ScHandle(ns, first, isHead, isGet);
@@ -286,6 +339,183 @@ internal static class Program
         }
     }
 
+
+
+
+    // ---- Referer-gated direct media (e.g. an mp4 that 404s without the
+    // watch-page Referer). The extension appends #gp_referer=<url> to the
+    // media URL; this proxy fetches from the origin with that header and
+    // streams the body (including Range) to GridPlayer on loopback. ----
+    static bool RefMode;
+    static string RefUrl;
+    static string RefReferer;
+
+    static bool RefParse(string url, out string media, out string referer)
+    {
+        media = url;
+        referer = null;
+        if (string.IsNullOrEmpty(url)) return false;
+        int hash = url.IndexOf('#');
+        if (hash < 0) return false;
+        string baseUrl = url.Substring(0, hash);
+        string frag = url.Substring(hash + 1);
+        Match m = Regex.Match(frag, @"(?:^|&)gp_referer=([^&]*)", RegexOptions.IgnoreCase);
+        if (!m.Success) return false;
+        try { referer = Uri.UnescapeDataString(m.Groups[1].Value); }
+        catch { referer = m.Groups[1].Value; }
+        string newFrag = Regex.Replace(frag, @"(?:^|&)gp_referer=[^&]*", "");
+        if (newFrag.StartsWith("&")) newFrag = newFrag.Substring(1);
+        media = string.IsNullOrEmpty(newFrag) ? baseUrl : baseUrl + "#" + newFrag;
+        return !string.IsNullOrEmpty(referer) && !string.IsNullOrEmpty(media);
+    }
+
+    static string RefLoopbackPath()
+    {
+        string name = "video.mp4";
+        try
+        {
+            string path = new Uri(RefUrl).AbsolutePath;
+            int slash = path.LastIndexOf('/');
+            if (slash >= 0 && slash < path.Length - 1) name = path.Substring(slash + 1);
+            name = Uri.UnescapeDataString(name);
+        }
+        catch { }
+        if (string.IsNullOrEmpty(name)) name = "video.mp4";
+        name = name.Replace("/", "").Replace("\\", "");
+        if (name.Length > 120) name = name.Substring(name.Length - 120);
+        return "ref/" + Uri.EscapeDataString(name);
+    }
+
+    static void RefLog(string msg)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + (msg ?? "") + Environment.NewLine;
+            File.AppendAllText(Path.Combine(dir, "ref-proxy.log"), line, new UTF8Encoding(false));
+        }
+        catch { }
+    }
+
+    static string RefHeader(string head, string name)
+    {
+        if (string.IsNullOrEmpty(head) || string.IsNullOrEmpty(name)) return null;
+        Match m = Regex.Match(head, @"^" + Regex.Escape(name) + @"\s*:\s*(.*?)\r?$",
+            RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value.Trim() : null;
+    }
+
+    // HttpWebRequest forbids setting the Range header via Headers[]; it throws
+    // ArgumentException ("must be modified using the appropriate property or
+    // method"), which the proxy used to turn into a bare HTTP 502. Use AddRange.
+    static bool RefApplyRange(HttpWebRequest req, string range)
+    {
+        if (string.IsNullOrEmpty(range)) return true;
+        string v = range.Trim();
+        Match m = Regex.Match(v, @"^bytes=(\d+)-(\d+)?$", RegexOptions.IgnoreCase);
+        if (m.Success)
+        {
+            long from = long.Parse(m.Groups[1].Value);
+            if (m.Groups[2].Success && m.Groups[2].Value.Length > 0)
+                req.AddRange(from, long.Parse(m.Groups[2].Value));
+            else
+                req.AddRange(from);
+            return true;
+        }
+        m = Regex.Match(v, @"^bytes=-(\d+)$", RegexOptions.IgnoreCase);
+        if (m.Success)
+        {
+            req.AddRange(-long.Parse(m.Groups[1].Value));
+            return true;
+        }
+        RefLog("unparsed Range header: " + v);
+        return false;
+    }
+
+    static void RefHandle(NetworkStream ns, string head, bool isHead, bool isGet)
+    {
+        if (!isHead && !isGet)
+        {
+            byte[] deny = Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            ns.Write(deny, 0, deny.Length);
+            return;
+        }
+        string range = RefHeader(head, "Range");
+        HttpWebResponse resp = null;
+        try
+        {
+            EnsureTls();
+            var req = (HttpWebRequest)WebRequest.Create(RefUrl);
+            req.Method = isHead ? "HEAD" : "GET";
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 600000;
+            req.AllowAutoRedirect = true;
+            req.AutomaticDecompression = DecompressionMethods.None;
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+            req.Accept = "*/*";
+            if (!string.IsNullOrEmpty(RefReferer)) req.Referer = RefReferer;
+            RefApplyRange(req, range);
+            RefLog((isHead ? "HEAD " : "GET ") + RefUrl
+                + (string.IsNullOrEmpty(range) ? "" : " range=" + range)
+                + (string.IsNullOrEmpty(RefReferer) ? "" : " referer=" + RefReferer));
+            try
+            {
+                resp = (HttpWebResponse)req.GetResponse();
+            }
+            catch (WebException ex)
+            {
+                resp = ex.Response as HttpWebResponse;
+                if (resp == null)
+                {
+                    RefLog("upstream WebException: " + ex.Status + " " + ex.Message);
+                    throw;
+                }
+            }
+            int code = (int)resp.StatusCode;
+            RefLog("upstream " + code + " " + (resp.StatusDescription ?? "") + " len=" + resp.ContentLength);
+            string reason = string.IsNullOrEmpty(resp.StatusDescription) ? "OK" : resp.StatusDescription;
+            var oh = new StringBuilder();
+            oh.Append("HTTP/1.1 ").Append(code).Append(" ").Append(reason).Append("\r\n");
+            string ct = resp.ContentType;
+            if (!string.IsNullOrEmpty(ct)) oh.Append("Content-Type: ").Append(ct).Append("\r\n");
+            if (resp.ContentLength >= 0)
+                oh.Append("Content-Length: ").Append(resp.ContentLength).Append("\r\n");
+            string cr = resp.Headers["Content-Range"];
+            if (!string.IsNullOrEmpty(cr)) oh.Append("Content-Range: ").Append(cr).Append("\r\n");
+            string ar = resp.Headers["Accept-Ranges"];
+            oh.Append("Accept-Ranges: ").Append(string.IsNullOrEmpty(ar) ? "bytes" : ar).Append("\r\n");
+            oh.Append("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+            byte[] hb = Encoding.ASCII.GetBytes(oh.ToString());
+            ns.Write(hb, 0, hb.Length);
+            if (!isHead)
+            {
+                Stream src = resp.GetResponseStream();
+                if (src != null)
+                {
+                    var buf = new byte[65536];
+                    int n;
+                    while ((n = src.Read(buf, 0, buf.Length)) > 0)
+                        ns.Write(buf, 0, n);
+                }
+            }
+            ns.Flush();
+        }
+        catch (Exception ex)
+        {
+            RefLog("502 " + ex.GetType().Name + ": " + ex.Message);
+            try
+            {
+                byte[] err = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                ns.Write(err, 0, err.Length);
+            }
+            catch { }
+        }
+        finally
+        {
+            if (resp != null) try { resp.Close(); } catch { }
+        }
+    }
 
 
     // ---- Stripchat / xhamsterlive (Mouflon v2) ----

@@ -1,3 +1,11 @@
+// MV3 only allows importScripts() during the initial service-worker
+// evaluation. Loading the table lazily on click throws, isYtdlpPassThrough
+// then returns false, and a sniffed m3u8/mp4 is sent instead of the page.
+try { importScripts('ytdlp-sites.js'); } catch (e) {
+  console.error('GridPlayer: failed to load yt-dlp site table:', e);
+  self.isYtdlpSupportedUrl = function () { return false; };
+}
+
 const MENU_ID = 'send-to-gridplayer';
 const MAX_PER_TAB = 20;
 
@@ -34,8 +42,11 @@ function typeFromUrl(url) {
 
 function classify(url, contentType) {
   if (contentType) {
-    if (/mpegurl/i.test(contentType)) return 'hls';
-    if (/dash\+xml/i.test(contentType)) return 'dash';
+    const ct = String(contentType).split(';')[0].trim();
+    if (/mpegurl/i.test(ct)) return 'hls';
+    if (/dash\+xml/i.test(ct)) return 'dash';
+    // Honour video/* even when the path has a non-standard extension (.mp6, no ext).
+    if (CT_VIDEO.test(ct) || /^video\/(mp4|webm|x-matroska|quicktime|x-m4v)/i.test(ct)) return 'video';
   }
   const t = typeFromUrl(url);
   if (t) return t;
@@ -272,15 +283,33 @@ function urlFromSelection(text) {
   return null;
 }
 
-function isUsablePageLink(url, pageUrl, frameUrl) {
+// The top-level yt-dlp/Streamlink watch or room page, if we are on one.
+// tabUrl first: a subframe click may report an /embed/ pageUrl that the
+// site table does not list, while the tab is still the supported watch URL.
+function ytdlpContextPage(pageUrl, frameUrl, tabUrl) {
+  if (tabUrl && isYtdlpPassThrough(tabUrl)) return tabUrl;
+  if (pageUrl && isYtdlpPassThrough(pageUrl)) return pageUrl;
+  if (frameUrl && isYtdlpPassThrough(frameUrl)) return frameUrl;
+  return null;
+}
+
+function isUsablePageLink(url, pageUrl, frameUrl, tabUrl) {
   if (!isHttpUrl(url)) return false;
   if (pageUrl && sameDocument(url, pageUrl)) return false;
   if (frameUrl && sameDocument(url, frameUrl)) return false;
+  if (tabUrl && sameDocument(url, tabUrl)) return false;
+  const watch = ytdlpContextPage(pageUrl, frameUrl, tabUrl);
+  if (watch) {
+    // A player fallback or download <a href="...mp4"> must not beat the page.
+    if (looksLikeStream(url)) return false;
+    // Only a link to a *different* supported page (a thumbnail) wins.
+    if (!isYtdlpPassThrough(url)) return false;
+  }
   return true;
 }
 
 async function askContentContext(tabId, frameId) {
-  const empty = { href: null, onLink: false, onMedia: false };
+  const empty = { href: null, onLink: false, onMedia: false, mediaSrc: null };
   try {
     const opts = {};
     if (typeof frameId === 'number' && frameId >= 0) opts.frameId = frameId;
@@ -294,13 +323,9 @@ async function askContentContext(tabId, frameId) {
 
 function ensureYtdlpSites() {
   if (typeof isYtdlpSupportedUrl === 'function') return;
-  try {
-    importScripts('ytdlp-sites.js');
-  } catch (e) {
-    console.error('GridPlayer: failed to load yt-dlp site table:', e);
-    // Avoid retrying on every click if the file is missing.
-    self.isYtdlpSupportedUrl = function () { return false; };
-  }
+  // Late importScripts is forbidden in MV3; the table is loaded at the
+  // top of this file. If that failed, treat every URL as unsupported.
+  self.isYtdlpSupportedUrl = function () { return false; };
 }
 
 function isChaturbateFamilyUrl(url) {
@@ -327,58 +352,263 @@ function isYtdlpPassThrough(url) {
   }
 }
 
+
+function originReferer(url) {
+  try { return new URL(url).origin + '/'; } catch (e) { return null; }
+}
+
+// Marker the helper strips before talking to the origin. GridPlayer itself
+// is not given this URL: tryOpenProtocol wraps it, the helper proxies.
+function withGpReferer(url, referer) {
+  if (!isHttpUrl(url) || !isHttpUrl(referer)) return url;
+  try {
+    const hash = url.indexOf('#');
+    const base = hash < 0 ? url : url.slice(0, hash);
+    let frag = hash < 0 ? '' : url.slice(hash + 1);
+    frag = frag.replace(/(?:^|&)gp_referer=[^&]*/g, '').replace(/^&/, '');
+    const marker = 'gp_referer=' + encodeURIComponent(new URL(referer).origin + '/');
+    return base + '#' + (frag ? frag + '&' : '') + marker;
+  } catch (e) { return url; }
+}
+
+function stripGpReferer(url) {
+  if (!url) return url;
+  const hash = url.indexOf('#');
+  if (hash < 0) return url;
+  const base = url.slice(0, hash);
+  let frag = url.slice(hash + 1).replace(/(?:^|&)gp_referer=[^&]*/g, '').replace(/^&/, '');
+  return frag ? base + '#' + frag : base;
+}
+
+function isLoopbackUrl(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+  } catch (e) { return false; }
+}
+
+// Special / whitelist routes must never go through the Referer proxy.
+function isSpecialOrYtdlpUrl(url) {
+  if (!isHttpUrl(url)) return false;
+  if (chaturbateRoomFromUrl(url) || stripchatRoomFromUrl(url)) return true;
+  if (isTokenUrl(url) && mmcdnSlug(url)) return true;
+  return isYtdlpPassThrough(url);
+}
+
+// How GridPlayer is given this URL. The Referer proxy is a last resort:
+// yt-dlp/Streamlink pages, Chaturbate rooms, Stripchat/xhamsterlive rooms,
+// mmcdn token masters, and sniffed media that play without a Referer are
+// sent as-is (1.10.0 behaviour).
+function chooseOpenRoute(target, opts) {
+  opts = opts || {};
+  const copyUrl = stripGpReferer(target);
+  if (!isHttpUrl(copyUrl)) return { route: 'none', openUrl: target, copyUrl: target };
+  if (chaturbateRoomFromUrl(copyUrl)) {
+    return { route: 'chaturbate', openUrl: copyUrl, copyUrl };
+  }
+  if (stripchatRoomFromUrl(copyUrl)) {
+    return { route: 'stripchat', openUrl: copyUrl, copyUrl };
+  }
+  if (isTokenUrl(copyUrl) && mmcdnSlug(copyUrl)) {
+    return { route: 'mmcdn', openUrl: copyUrl, copyUrl };
+  }
+  if (isYtdlpPassThrough(copyUrl)) {
+    return { route: 'ytdlp', openUrl: copyUrl, copyUrl };
+  }
+  const referer = opts.referer;
+  if (opts.needsReferer && isHttpUrl(referer) && (looksLikeStream(copyUrl) || opts.onMedia)) {
+    return { route: 'referer-proxy', openUrl: withGpReferer(copyUrl, referer), copyUrl };
+  }
+  if (looksLikeStream(copyUrl) || opts.onMedia) {
+    return { route: 'sniffed', openUrl: copyUrl, copyUrl };
+  }
+  return { route: 'page', openUrl: copyUrl, copyUrl };
+}
+
+function shouldProbeReferer(url, referer) {
+  if (!isHttpUrl(url) || !isHttpUrl(referer)) return false;
+  if (isSpecialOrYtdlpUrl(url) || isLoopbackUrl(url) || isTokenUrl(url) || isMmcdnHost(url)) return false;
+  return looksLikeStream(url);
+}
+
+// Cheap Range GET with no Referer. 2xx means the file plays as-is;
+// 401/403/404 means try the Referer proxy. Never called on token URLs.
+async function mediaNeedsReferer(url, referer) {
+  if (!shouldProbeReferer(url, referer)) return false;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 3000);
+  try {
+    const r = await fetch(url, {
+      method: 'GET',
+      signal: ctl.signal,
+      redirect: 'follow',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      headers: { Range: 'bytes=0-1023', Accept: '*/*' }
+    });
+    if (r.status >= 200 && r.status < 300) return false;
+    if (r.status === 401 || r.status === 403 || r.status === 404) return true;
+    return false;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// Pull a direct media URL out of a click-to-play player page (video.src = "...").
+// Prefer a real .mp4 over odd extensions used by bot-trap branches.
+function pickMediaFromPlayerHtml(html) {
+  if (!html) return null;
+  const found = [];
+  const re = /(?:video|player)?\.src\s*=\s*['"](https?:[^'"]+)['"]/gi;
+  let m;
+  while ((m = re.exec(html))) found.push(m[1]);
+  const srcRe = /<source\b[^>]*\bsrc=["'](https?:[^"']+)["']/gi;
+  while ((m = srcRe.exec(html))) found.push(m[1]);
+  if (!found.length) return null;
+  const real = found.filter((u) => /\.(mp4|m4v|webm|mkv)(\?|$)/i.test(u));
+  return real.length ? real[real.length - 1] : found[found.length - 1];
+}
+
+// Same-origin click-to-play: an iframe (or this frame) points at
+// loading_video.php / play.php?idd=&vv=. Fetch play.php in the page's
+// origin so the request carries a Referer (a background fetch would not).
+async function findPlayerMediaInTab(tabId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        function paramsFrom(href) {
+          try {
+            const u = new URL(href, location.href);
+            const idd = u.searchParams.get('idd');
+            const vv = u.searchParams.get('vv');
+            if (idd && /(?:loading_video|play)\.php$/i.test(u.pathname)) {
+              return { idd, vv, origin: u.origin };
+            }
+          } catch (e) { /* ignore */ }
+          return null;
+        }
+        function pick(html) {
+          if (!html) return null;
+          const found = [];
+          const re = /(?:video|player)?\.src\s*=\s*['"](https?:[^'"]+)['"]/gi;
+          let m;
+          while ((m = re.exec(html))) found.push(m[1]);
+          const real = found.filter((u) => /\.(mp4|m4v|webm|mkv)(\?|$)/i.test(u));
+          return real.length ? real[real.length - 1] : (found[found.length - 1] || null);
+        }
+        // Only the click-to-play player page, not a random <video> in an ad frame.
+        // The cursor's own media is handled via srcUrl / mediaSrc.
+        let p = paramsFrom(location.href);
+        if (!p) {
+          const iframes = document.querySelectorAll('iframe[src]');
+          for (const f of iframes) {
+            p = paramsFrom(f.getAttribute('src') || f.src);
+            if (p) break;
+          }
+        }
+        if (!p) return { url: null };
+        const play = p.origin + '/play.php?idd=' + encodeURIComponent(p.idd)
+          + (p.vv ? '&vv=' + encodeURIComponent(p.vv) : '');
+        return fetch(play, { credentials: 'include', headers: { Accept: 'text/html' } })
+          .then((r) => r.ok ? r.text() : '')
+          .then((html) => {
+            const url = pick(html);
+            return url ? { url, via: 'play' } : { url: null };
+          })
+          .catch(() => ({ url: null }));
+      }
+    });
+    for (const row of results || []) {
+      const r = row && row.result;
+      if (r && r.url && /^https?:/i.test(r.url)) return r.url;
+    }
+  } catch (e) {
+    console.warn('GridPlayer: player lookup failed:', e);
+  }
+  return null;
+}
+
+// Pure precedence (same order as 1.10.0, with two narrow additions):
+// (a) selected URL, (b) link to a different document (on a yt-dlp watch
+// page, only a different yt-dlp page, never a stream href), (c) yt-dlp /
+// room page as-is (beats srcUrl / mediaSrc / sniffed), (d) media under
+// the cursor, (e) sniffed stream, (f) last resort: play.php Referer media,
+// (g) page URL.
+function resolveTargetFromParts(p) {
+  const hadSelection = !!p.hadSelection;
+  const pageUrl = p.pageUrl || null;
+  const frameUrl = p.frameUrl || null;
+  if (hadSelection && p.selectionUrl) {
+    return { url: p.selectionUrl, noUrlInSelection: false, resolvable: true };
+  }
+  const tabUrl = p.tabUrl || null;
+  if (!p.bigPlayer && p.chromeLink && isUsablePageLink(p.chromeLink, pageUrl, frameUrl, tabUrl)) {
+    return { url: p.chromeLink, onLink: true, resolvable: true, noUrlInSelection: hadSelection };
+  }
+  if (!p.bigPlayer && p.csLink && isUsablePageLink(p.csLink, pageUrl, frameUrl, tabUrl)) {
+    return { url: p.csLink, onLink: true, resolvable: true, noUrlInSelection: hadSelection };
+  }
+  const watchPage = ytdlpContextPage(pageUrl, frameUrl, tabUrl);
+  if (watchPage) {
+    return { url: watchPage, onPage: true, resolvable: true, noUrlInSelection: hadSelection };
+  }
+  if (isHttpUrl(p.srcUrl) && looksLikeStream(p.srcUrl)) {
+    return { url: p.srcUrl, onMedia: true, noUrlInSelection: hadSelection };
+  }
+  if (isHttpUrl(p.mediaSrc) && looksLikeStream(p.mediaSrc)) {
+    return { url: p.mediaSrc, onMedia: true, noUrlInSelection: hadSelection };
+  }
+  if (p.sniffedUrl) {
+    return { url: p.sniffedUrl, noUrlInSelection: hadSelection };
+  }
+  if (p.playerUrl) {
+    return {
+      url: p.playerUrl,
+      onMedia: true,
+      needsReferer: true,
+      referer: originReferer(frameUrl || pageUrl),
+      noUrlInSelection: hadSelection
+    };
+  }
+  if (pageUrl) return { url: pageUrl, siteOnly: true, noUrlInSelection: hadSelection };
+  if (p.tabUrl) return { url: p.tabUrl, siteOnly: true, noUrlInSelection: hadSelection };
+  return { url: null, noUrlInSelection: hadSelection };
+}
+
 async function resolveTarget(info, tab) {
   const pageUrl = info.pageUrl || tab.url || null;
   const frameUrl = info.frameUrl || null;
   const hadSelection = !!(info.selectionText && String(info.selectionText).trim());
-
-  // (a) URL in selected text
-  if (hadSelection) {
-    const fromSel = urlFromSelection(info.selectionText);
-    if (fromSel) return { url: fromSel, noUrlInSelection: false, resolvable: true };
-  }
-
   const cs = await askContentContext(tab.id, info.frameId);
+  const parts = {
+    hadSelection,
+    selectionUrl: hadSelection ? urlFromSelection(info.selectionText) : null,
+    bigPlayer: !!cs.big,
+    chromeLink: isHttpUrl(info.linkUrl) ? info.linkUrl : null,
+    csLink: isHttpUrl(cs.href) ? cs.href : null,
+    pageUrl,
+    frameUrl,
+    srcUrl: info.srcUrl || null,
+    mediaSrc: isHttpUrl(cs.mediaSrc) ? cs.mediaSrc : null,
+    tabUrl: tab.url || null
+  };
 
-  // (b) linkUrl from Chrome, or from the content script when it points at
-  //     a different document than the page (grid item → video page).
-  // A big element under the cursor (main player, or a huge overlay) is not a
-  // grid tile: skip link guesses there and fall through to sniffed streams.
-  const bigPlayer = !!cs.big;
-  const chromeLink = isHttpUrl(info.linkUrl) ? info.linkUrl : null;
-  if (!bigPlayer && chromeLink && isUsablePageLink(chromeLink, pageUrl, frameUrl)) {
-    return { url: chromeLink, onLink: true, resolvable: true, noUrlInSelection: hadSelection };
-  }
+  // Cheap paths: no need to sniff or fetch play.php if an earlier rule already won.
+  let decided = resolveTargetFromParts(parts);
+  if (decided.url && (decided.resolvable || decided.onMedia)) return decided;
 
-  const csLink = isHttpUrl(cs.href) ? cs.href : null;
-  if (!bigPlayer && csLink && isUsablePageLink(csLink, pageUrl, frameUrl)) {
-    return { url: csLink, onLink: true, resolvable: true, noUrlInSelection: hadSelection };
-  }
-
-  // (c) Current page is a yt-dlp-supported watch/room URL (or a Chaturbate /
-  //     Stripchat room): send the page, not a hover-preview or sniffed stream.
-  //     Grid tiles are handled in (b) via the tile's own link.
-  if (pageUrl && isYtdlpPassThrough(pageUrl)) {
-    return { url: pageUrl, onPage: true, resolvable: true, noUrlInSelection: hadSelection };
-  }
-
-  // (d) srcUrl if http(s) and stream-like (not blob: previews)
-  if (isHttpUrl(info.srcUrl) && looksLikeStream(info.srcUrl)) {
-    return { url: info.srcUrl, onMedia: true, noUrlInSelection: hadSelection };
-  }
-
-  // (e) No usable link under the cursor (plain page click, or the main
-  //     player's blob: video) -> use the best sniffed stream for this tab.
   const list = tabs.get(tab.id);
-  const best = (await findMasterPlaylist(list)) || pickBest(list);
-  if (best) return { url: best, noUrlInSelection: hadSelection };
+  parts.sniffedUrl = (await findMasterPlaylist(list)) || pickBest(list) || null;
+  decided = resolveTargetFromParts(parts);
+  if (decided.url && !decided.siteOnly) return decided;
 
-  // (e) pageUrl
-  // siteOnly: the site resolver may help here, but never open a tab for the current page.
-  if (pageUrl) return { url: pageUrl, siteOnly: true, noUrlInSelection: hadSelection };
-  if (tab.url) return { url: tab.url, siteOnly: true, noUrlInSelection: hadSelection };
-
-  return { url: null, noUrlInSelection: hadSelection };
+  try {
+    parts.playerUrl = await findPlayerMediaInTab(tab.id);
+  } catch (e) { parts.playerUrl = null; }
+  return resolveTargetFromParts(parts);
 }
 
 // Injected into the page: fire the custom protocol via a hidden iframe.
@@ -730,15 +960,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   const target = up.url;
   const kind = up.kind || kindOf(target, tab.id);
-  const copied = await copyToClipboard(tab.id, target);
+  const copied = await copyToClipboard(tab.id, stripGpReferer(target));
 
   // Local auto-open is optional (gridplayer: helper on Windows/macOS/Linux).
   // Never let a protocol failure block the clipboard path (already done).
+  // Referer proxy only when a special/whitelist route does not apply and
+  // the media host actually needs a Referer (play.php, or a failed no-Referer probe).
+  const referer = resolved.referer || originReferer(info.frameUrl || info.pageUrl || tab.url);
+  let needsReferer = !!resolved.needsReferer;
+  if (!needsReferer) {
+    try { needsReferer = await mediaNeedsReferer(target, referer); } catch (e) { needsReferer = false; }
+  }
+  const decided = chooseOpenRoute(target, {
+    referer, needsReferer, onMedia: !!(resolved.onMedia || up.onMedia)
+  });
   let opened = false;
   try {
     const platform = await chrome.runtime.getPlatformInfo();
     if (platform && (platform.os === 'win' || platform.os === 'mac' || platform.os === 'linux')) {
-      opened = await tryOpenProtocol(tab.id, target);
+      opened = await tryOpenProtocol(tab.id, decided.openUrl);
     }
   } catch (e) {
     console.error('GridPlayer: platform/protocol step failed:', e);

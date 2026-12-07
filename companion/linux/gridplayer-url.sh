@@ -319,6 +319,18 @@ if [ "$dry" = 1 ]; then
   exit 0
 fi
 
+# Direct media that carries #gp_referer=: proxy it on loopback so GridPlayer
+# can play hosts that 404 without the watch-page Referer.
+if [ -z "$playlist" ] && command -v python3 >/dev/null 2>&1 && [[ "$url" == *gp_referer=* ]]; then
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  refpy="$here/gridplayer-referer.py"
+  [ -f "$refpy" ] || refpy="$here/../shared/gridplayer-referer.py"
+  if [ -f "$refpy" ]; then
+    ref="$(python3 "$refpy" "$url" 2>/dev/null | head -n1 || true)"
+    case "$ref" in http://127.0.0.1:*) url="$ref" ;; esac
+  fi
+fi
+
 # Stripchat / xhamsterlive (Mouflon-protected HLS): serve a decoded playlist on loopback.
 if [ -z "$playlist" ] && command -v python3 >/dev/null 2>&1 \
    && [[ "$url" =~ (^https?://[a-z0-9.-]+\.doppiocdn[0-9]*\.[a-z]+/)|((stripchat|xhamsterlive)\.) ]]; then

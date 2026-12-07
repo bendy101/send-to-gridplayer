@@ -42,8 +42,12 @@ on open location this_URL
 	end if
 
 	if rewritten is "" then
-		set scUrl to my startStripchat(decoded)
-		if scUrl is not "" then set target to scUrl
+		set refUrl to my startRefererProxy(decoded)
+		if refUrl is not "" then set target to refUrl
+		if refUrl is "" then
+			set scUrl to my startStripchat(decoded)
+			if scUrl is not "" then set target to scUrl
+		end if
 	end if
 
 	try
@@ -56,6 +60,17 @@ on open location this_URL
 		end try
 	end try
 end open location
+
+
+on startRefererProxy(src)
+	-- Direct media with #gp_referer=: loopback proxy from gridplayer-referer.py, or "".
+	try
+		set cmd to "case " & quoted form of src & " in *gp_referer=*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-referer.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); $PY \"$M\" " & quoted form of src & " 2>/dev/null | head -n1"
+		return do shell script cmd
+	on error
+		return ""
+	end try
+end startRefererProxy
 
 on startStripchat(src)
 	-- Stripchat / xhamsterlive (Mouflon-protected HLS): loopback playlist from gridplayer-stripchat.py, or "".

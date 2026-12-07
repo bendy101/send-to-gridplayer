@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+// Run from the repo root: node tools/test-routes.js
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const root = path.resolve(__dirname, '..');
+const src = fs.readFileSync(path.join(root, 'ytdlp-sites.js'), 'utf8');
+const bg = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
+
+function extractFn(name) {
+  const re = new RegExp('function ' + name + '\\([^{]*\\{');
+  const m = re.exec(bg);
+  assert(m, name + ' not found in background.js');
+  let i = m.index, depth = 0, started = false;
+  for (; i < bg.length; i++) {
+    if (bg[i] === '{') { depth++; started = true; }
+    else if (bg[i] === '}') { depth--; if (started && depth === 0) { i++; break; } }
+  }
+  return bg.slice(m.index, i);
+}
+function extractConst(name) {
+  const re = new RegExp('const ' + name + ' = [\\s\\S]*?;\\n');
+  const m = re.exec(bg);
+  assert(m, name + ' not found');
+  return m[0];
+}
+
+const ytdlpCtx = { self: {}, console, URL, RegExp, Array, Object, Set };
+vm.createContext(ytdlpCtx);
+vm.runInContext(src, ytdlpCtx);
+const isYtdlpSupportedUrl = ytdlpCtx.self.isYtdlpSupportedUrl || ytdlpCtx.isYtdlpSupportedUrl;
+assert.equal(typeof isYtdlpSupportedUrl, 'function', 'generated matcher missing');
+
+const ctx = {
+  isHttpUrl: (url) => !!url && /^https?:/i.test(url),
+  isYtdlpSupportedUrl,
+  ensureYtdlpSites: () => {},
+  URL, RegExp, Array, Object, Set, String, console,
+};
+vm.runInNewContext(
+  extractConst('CB_HOST') + extractConst('CB_NOT_ROOMS') +
+  extractConst('SC_HOST') + extractConst('SC_NOT_ROOMS') +
+  extractFn('pathOf') + extractFn('typeFromUrl') + extractFn('looksLikeStream') +
+  extractFn('isTokenUrl') + extractFn('isMmcdnHost') + extractFn('mmcdnSlug') +
+  extractFn('chaturbateRoomFromUrl') + extractFn('stripchatRoomFromUrl') +
+  extractFn('isChaturbateFamilyUrl') + extractFn('isStripchatFamilyUrl') +
+  extractFn('isYtdlpPassThrough') + extractFn('ytdlpContextPage') +
+  extractFn('isUsablePageLink') +
+  extractFn('sameDocument') + extractFn('originReferer') +
+  extractFn('withGpReferer') + extractFn('stripGpReferer') +
+  extractFn('isLoopbackUrl') + extractFn('isSpecialOrYtdlpUrl') +
+  extractFn('chooseOpenRoute') + extractFn('shouldProbeReferer') +
+  extractFn('resolveTargetFromParts') +
+  extractFn('canonicalChaturbateRoomUrl'),
+  ctx
+);
+
+const {
+  resolveTargetFromParts, chooseOpenRoute, shouldProbeReferer,
+  withGpReferer, canonicalChaturbateRoomUrl, isYtdlpPassThrough
+} = ctx;
+
+const YT = 'https://www.youtube.com/watch?v=dQw4w9wgGcQ';
+const TWITCH = 'https://www.twitch.tv/pokimane';
+const CB_PAGE = 'https://chaturbate.com/siswet19/';
+const SC_PAGE = 'https://stripchat.com/SherryAgins';
+const M3U8 = 'https://cdn.example.com/live/master.m3u8';
+const GENERIC_PAGE = 'https://example.com/watch/live';
+const RIP_PAGE = 'https://www.showcamrips.com/show-cam-sex-movies/2241043-damndoggy-chaturbate-webcam-rip-20261115-060937.html';
+const RIP_MP4 = 'https://vidm.suzavido.top/videos4/1/damndoggy_-couple-_2026.11.15_06.09.37.mp4';
+const RIP_REF = 'https://www.showcamrips.com/';
+
+function finish(resolved, upgradeUrl, needsReferer) {
+  const target = upgradeUrl || resolved.url;
+  return chooseOpenRoute(target, {
+    referer: resolved.referer || (resolved.onPage || resolved.resolvable ? null : ctx.originReferer(resolved._page || null)),
+    needsReferer: !!needsReferer,
+    onMedia: !!resolved.onMedia
+  });
+}
+
+const rows = [];
+
+// 1. YouTube watch page, even if a media file was also sniffed
+{
+  const r = resolveTargetFromParts({
+    pageUrl: YT,
+    sniffedUrl: 'https://googlevideo.example/video.mp4',
+    mediaSrc: 'https://googlevideo.example/video.mp4'
+  });
+  assert.strictEqual(r.url, YT);
+  assert.strictEqual(r.onPage, true);
+  const o = chooseOpenRoute(r.url, { needsReferer: false });
+  assert.strictEqual(o.route, 'ytdlp');
+  assert.strictEqual(o.openUrl, YT);
+  assert.ok(!o.openUrl.includes('gp_referer'), o.openUrl);
+  assert.strictEqual(shouldProbeReferer(o.openUrl, 'https://www.youtube.com/'), false);
+  rows.push(['YouTube watch page', r.url, o.route, o.openUrl]);
+}
+
+// 2. Twitch channel page
+{
+  const r = resolveTargetFromParts({ pageUrl: TWITCH, sniffedUrl: M3U8 });
+  assert.strictEqual(r.url, TWITCH);
+  assert.strictEqual(r.onPage, true);
+  const o = chooseOpenRoute(r.url, {});
+  assert.strictEqual(o.route, 'ytdlp');
+  assert.strictEqual(o.openUrl, TWITCH);
+  rows.push(['Twitch channel page', r.url, o.route, o.openUrl]);
+}
+
+// 3. Chaturbate room: page wins over sniff; open route is the canonical room URL
+{
+  const r = resolveTargetFromParts({
+    pageUrl: CB_PAGE,
+    sniffedUrl: 'https://edge-hls.mmcdn.com/live/origin.siswet19.abc12345678/llhls.m3u8?token=x'
+  });
+  assert.strictEqual(r.url, CB_PAGE);
+  assert.strictEqual(r.onPage, true);
+  const upgraded = canonicalChaturbateRoomUrl('siswet19');
+  const o = chooseOpenRoute(upgraded, { needsReferer: true, referer: 'https://chaturbate.com/' });
+  assert.strictEqual(o.route, 'chaturbate');
+  assert.strictEqual(o.openUrl, upgraded);
+  assert.ok(!o.openUrl.includes('gp_referer'));
+  rows.push(['Chaturbate room', upgraded, o.route, o.openUrl]);
+}
+
+// 4. Stripchat room: page wins; helper gets the room page, not the proxy
+{
+  const r = resolveTargetFromParts({ pageUrl: SC_PAGE, sniffedUrl: M3U8 });
+  assert.strictEqual(r.url, SC_PAGE);
+  assert.strictEqual(r.onPage, true);
+  const o = chooseOpenRoute(SC_PAGE, { needsReferer: true, referer: 'https://stripchat.com/' });
+  assert.strictEqual(o.route, 'stripchat');
+  assert.strictEqual(o.openUrl, SC_PAGE);
+  assert.ok(!o.openUrl.includes('gp_referer'));
+  rows.push(['Stripchat room', SC_PAGE, o.route, o.openUrl]);
+}
+
+// 5. Plain sniffed m3u8 on a site yt-dlp does not know: send the playlist directly
+{
+  const r = resolveTargetFromParts({ pageUrl: GENERIC_PAGE, sniffedUrl: M3U8 });
+  assert.strictEqual(r.url, M3U8);
+  assert.ok(!r.needsReferer);
+  const o = chooseOpenRoute(r.url, {
+    referer: 'https://example.com/',
+    needsReferer: false
+  });
+  assert.strictEqual(o.route, 'sniffed');
+  assert.strictEqual(o.openUrl, M3U8);
+  assert.ok(!o.openUrl.includes('gp_referer'));
+  assert.strictEqual(shouldProbeReferer(M3U8, 'https://example.com/'), true);
+  rows.push(['Plain sniffed m3u8 page', M3U8, o.route, o.openUrl]);
+}
+
+// 6. showcamrips-style page: no yt-dlp, no sniff yet, play.php finds the mp4
+{
+  const r = resolveTargetFromParts({
+    pageUrl: RIP_PAGE,
+    playerUrl: RIP_MP4
+  });
+  assert.strictEqual(r.url, RIP_MP4);
+  assert.strictEqual(r.needsReferer, true);
+  assert.strictEqual(r.referer, RIP_REF);
+  const o = chooseOpenRoute(r.url, { referer: r.referer, needsReferer: true, onMedia: true });
+  assert.strictEqual(o.route, 'referer-proxy');
+  assert.ok(o.openUrl.startsWith(RIP_MP4 + '#gp_referer='), o.openUrl);
+  assert.strictEqual(decodeURIComponent(o.openUrl.split('gp_referer=')[1]), RIP_REF);
+  assert.strictEqual(o.copyUrl, RIP_MP4);
+  rows.push(['showcamrips (play.php)', RIP_MP4, o.route, o.openUrl]);
+}
+
+// Same page after the file was sniffed / is already playing: still not yt-dlp;
+// a failed no-Referer probe (needsReferer) turns on the proxy, otherwise direct.
+{
+  const r = resolveTargetFromParts({
+    pageUrl: RIP_PAGE,
+    mediaSrc: RIP_MP4,
+    sniffedUrl: RIP_MP4
+  });
+  assert.strictEqual(r.url, RIP_MP4);
+  assert.strictEqual(r.onMedia, true);
+  assert.ok(!r.needsReferer);
+  const direct = chooseOpenRoute(r.url, { referer: RIP_REF, needsReferer: false, onMedia: true });
+  assert.strictEqual(direct.route, 'sniffed');
+  const proxied = chooseOpenRoute(r.url, { referer: RIP_REF, needsReferer: true, onMedia: true });
+  assert.strictEqual(proxied.route, 'referer-proxy');
+  rows.push(['showcamrips (sniffed, probe says needs Referer)', RIP_MP4, proxied.route, proxied.openUrl]);
+}
+
+
+// xhamster watch page: player fallback <a href="...mp4">, video src, and sniffed
+// HLS must not beat the page URL (the 1.11.2 bug). A thumbnail to another video still wins.
+const XH_PAGE = 'https://xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK';
+const XH_DE = 'https://de.xhamster.com/videos/three-college-slut-ass-in-my-bed-xhfsBIK';
+const XH_THUMB = 'https://xhamster.com/videos/some-other-clip-xhABCDE';
+const XH_MP4 = 'https://video7.xhcdn.com/key=abc,end=1/data=x/speed=0/027/261/193/480p.h264.mp4';
+const XH_M3U8 = 'https://video-nss-a.xhcdn.com/media=hls4/027/261/193/_TPL_.av1.mp4.m3u8';
+
+{
+  const r = resolveTargetFromParts({
+    pageUrl: XH_PAGE,
+    tabUrl: XH_PAGE,
+    chromeLink: XH_MP4,
+    csLink: XH_MP4,
+    srcUrl: XH_MP4,
+    mediaSrc: XH_MP4,
+    sniffedUrl: XH_M3U8,
+    bigPlayer: false
+  });
+  assert.strictEqual(r.url, XH_PAGE, r.url);
+  assert.strictEqual(r.onPage, true);
+  const o = chooseOpenRoute(r.url, { needsReferer: true, referer: 'https://xhamster.com/' });
+  assert.strictEqual(o.route, 'ytdlp');
+  assert.strictEqual(o.openUrl, XH_PAGE);
+  assert.ok(!o.openUrl.includes('gp_referer'));
+  rows.push(['xhamster video page (player mp4 link + sniffed stream)', r.url, o.route, o.openUrl]);
+}
+
+{
+  const r = resolveTargetFromParts({
+    pageUrl: XH_DE,
+    tabUrl: XH_DE,
+    csLink: XH_MP4,
+    mediaSrc: XH_M3U8
+  });
+  assert.strictEqual(r.url, XH_DE);
+  assert.strictEqual(r.onPage, true);
+  const o = chooseOpenRoute(r.url, {});
+  assert.strictEqual(o.route, 'ytdlp');
+  rows.push(['xhamster video page (de. subdomain)', r.url, o.route, o.openUrl]);
+}
+
+{
+  const r = resolveTargetFromParts({
+    pageUrl: XH_PAGE,
+    tabUrl: XH_PAGE,
+    chromeLink: XH_THUMB,
+    srcUrl: XH_MP4,
+    sniffedUrl: XH_M3U8
+  });
+  assert.strictEqual(r.url, XH_THUMB);
+  assert.strictEqual(r.onLink, true);
+  const o = chooseOpenRoute(r.url, {});
+  assert.strictEqual(o.route, 'ytdlp');
+  assert.strictEqual(o.openUrl, XH_THUMB);
+  rows.push(['xhamster thumbnail to a different video', r.url, o.route, o.openUrl]);
+}
+
+{
+  // Listing page is not a watch URL: a thumbnail link should still be sent.
+  const r = resolveTargetFromParts({
+    pageUrl: 'https://xhamster.com/',
+    tabUrl: 'https://xhamster.com/',
+    chromeLink: XH_PAGE
+  });
+  assert.strictEqual(r.url, XH_PAGE);
+  assert.strictEqual(r.onLink, true);
+  const o = chooseOpenRoute(r.url, {});
+  assert.strictEqual(o.route, 'ytdlp');
+}
+
+{
+  // Click in an /embed/ frame on a watch tab: send the tab's watch URL, not the stream.
+  const r = resolveTargetFromParts({
+    pageUrl: 'https://xhamster.com/embed/xhfsBIK',
+    frameUrl: 'https://xhamster.com/embed/xhfsBIK',
+    tabUrl: XH_PAGE,
+    srcUrl: XH_M3U8,
+    mediaSrc: XH_M3U8
+  });
+  assert.strictEqual(r.url, XH_PAGE, r.url);
+  assert.strictEqual(r.onPage, true);
+}
+
+// A YouTube *link* on another page is still the whitelist route (upgrade leaves it as-is).
+{
+  const r = resolveTargetFromParts({
+    pageUrl: GENERIC_PAGE,
+    chromeLink: YT
+  });
+  assert.strictEqual(r.url, YT);
+  assert.strictEqual(r.onLink, true);
+  assert.ok(isYtdlpPassThrough(r.url));
+  const o = chooseOpenRoute(r.url, {});
+  assert.strictEqual(o.route, 'ytdlp');
+}
+
+// mmcdn token master is never proxied
+{
+  const mm = 'https://edge-hls.mmcdn.com/live/origin.someroom.abc12345678/llhls.m3u8?token=abc';
+  const o = chooseOpenRoute(mm, { referer: 'https://example.com/', needsReferer: true });
+  assert.strictEqual(o.route, 'mmcdn');
+  assert.strictEqual(o.openUrl, mm);
+  assert.strictEqual(shouldProbeReferer(mm, 'https://example.com/'), false);
+}
+
+const nameW = Math.max(...rows.map((r) => r[0].length));
+const routeW = Math.max(...rows.map((r) => r[2].length));
+console.log('Send-path routes');
+console.log('-'.repeat(nameW + routeW + 12));
+for (const [name, _resolved, route, openUrl] of rows) {
+  console.log(name.padEnd(nameW) + '  ' + route.padEnd(routeW) + '  ' + openUrl);
+}
+console.log('all route tests passed');

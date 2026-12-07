@@ -12,7 +12,8 @@ mkdir -p "$INSTALL_DIR" "$APPS_DIR"
 cp "$HERE/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-url.sh"
 cp "$HERE/../shared/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-mux.py"
 cp "$HERE/../shared/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-stripchat.py"
-chmod +x "$INSTALL_DIR/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-stripchat.py"
+cp "$HERE/../shared/gridplayer-referer.py" "$INSTALL_DIR/gridplayer-referer.py"
+chmod +x "$INSTALL_DIR/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-referer.py"
 
 cat > "$DESKTOP" <<DESK
 [Desktop Entry]

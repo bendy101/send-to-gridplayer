@@ -136,15 +136,19 @@ function inspectLastClick() {
   const href = findBestLink(ctx.target, ctx.x, ctx.y) || null;
   // "big" = the clicked thing is a main player, not a grid tile.
   let big = false;
+  let mediaSrc = null;
   try {
     const media = (ctx.target.closest && ctx.target.closest('video, audio')) || ctx.target;
     const r = media.getBoundingClientRect();
     big = r.width >= window.innerWidth * 0.45 || r.height >= window.innerHeight * 0.45;
+    const src = (media && (media.currentSrc || media.src)) || '';
+    if (/^https?:/i.test(src)) mediaSrc = src;
   } catch (e) { /* keep false */ }
   return {
     href,
     onLink: !!href,
     onMedia: isMediaNode(ctx.target),
+    mediaSrc,
     big,
     frameUrl: location.href
   };
@@ -155,6 +159,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   try {
     sendResponse(inspectLastClick());
   } catch (e) {
-    sendResponse({ href: null, onLink: false, onMedia: false, frameUrl: location.href });
+    sendResponse({ href: null, onLink: false, onMedia: false, mediaSrc: null, frameUrl: location.href });
   }
 });
