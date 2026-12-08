@@ -16,6 +16,16 @@ url = UriUnescape(raw)
 If Len(url) = 0 Then WScript.Quit 1
 
 Set sh = CreateObject("WScript.Shell")
+' Start GridPlayer in a writable folder (%TEMP%\GridPlayer). Launched by the
+' protocol handler, the working folder is C:\Windows\System32, which normal
+' users can't write to, and yt-dlp's format check then fails there.
+On Error Resume Next
+Dim fso, workDir
+Set fso = CreateObject("Scripting.FileSystemObject")
+workDir = fso.BuildPath(sh.ExpandEnvironmentStrings("%TEMP%"), "GridPlayer")
+If Not fso.FolderExists(workDir) Then fso.CreateFolder workDir
+If fso.FolderExists(workDir) Then sh.CurrentDirectory = workDir
+On Error GoTo 0
 cmd = """" & PlayerPath & """ """ & Replace(url, """", "\""") & """"
 sh.Run cmd, 0, False
 

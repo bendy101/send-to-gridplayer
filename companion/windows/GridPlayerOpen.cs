@@ -9,14 +9,17 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Collections.Generic;
 using Microsoft.Win32;
+using System.ComponentModel;
+using System.Security.Principal;
+using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("GridPlayerOpen")]
 [assembly: AssemblyProduct("GridPlayerOpen")]
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.0.0")]
-[assembly: AssemblyFileVersion("1.9.0.0")]
+[assembly: AssemblyVersion("1.9.1.0")]
+[assembly: AssemblyFileVersion("1.9.1.0")]
 
 internal static class Program
 {
@@ -39,6 +42,7 @@ internal static class Program
         string raw = null;
         SetupAction setup = SetupAction.None;
         bool anyArg = false;
+        bool reportNext = false;
         if (args != null)
         {
             foreach (string a in args)
@@ -61,6 +65,23 @@ internal static class Program
                     setup = SetupAction.Uninstall;
                     continue;
                 }
+                if (IsSetupFlag(a, "fix-shortcuts"))
+                {
+                    setup = SetupAction.FixSharedShortcuts;
+                    continue;
+                }
+                if (IsSetupFlag(a, "report") && setup == SetupAction.FixSharedShortcuts)
+                {
+                    // Next argument: file the elevated run writes its result to.
+                    reportNext = true;
+                    continue;
+                }
+                if (reportNext)
+                {
+                    shortcutReportFile = a;
+                    reportNext = false;
+                    continue;
+                }
                 if (raw == null) raw = a;
             }
         }
@@ -69,6 +90,7 @@ internal static class Program
         // double-click (no arguments at all) registers it.
         if (string.IsNullOrEmpty(raw))
         {
+            if (setup == SetupAction.FixSharedShortcuts) return RunFixSharedShortcuts();
             if (setup == SetupAction.None && !anyArg) setup = SetupAction.Install;
             if (setup != SetupAction.None) return RunSetup(setup);
             return 0;
@@ -225,6 +247,12 @@ internal static class Program
             string extra = Environment.GetEnvironmentVariable("GRIDPLAYER_EXTRA_ARGS");   // e.g. --user-data-dir <dir> (testing)
             psi.Arguments = (string.IsNullOrEmpty(extra) ? "" : extra + " ") + "\"" + target.Replace("\"", "\\\"") + "\"";
             psi.UseShellExecute = false;
+            // GridPlayer inherits our working folder. Chrome starts protocol
+            // handlers in C:\Windows\System32, which normal users can't write
+            // to, and yt-dlp's format check for newly uploaded YouTube videos
+            // writes a temp file in the working folder -> PermissionError.
+            string workDir = WritableWorkDir();
+            if (workDir != null) psi.WorkingDirectory = workDir;
             try
             {
                 Process.Start(psi);
@@ -607,7 +635,7 @@ internal static class Program
             if (!(host == "stripchat.com" || host.EndsWith(".stripchat.com") ||
                   host == "xhamsterlive.com" || host.EndsWith(".xhamsterlive.com")))
                 return null;
-            string path = (u.AbsolutePath ?? "").Trim('/');
+            string path = (u.AbsolutePath ?? "").Trim(new[] { '/' });
             if (path.Length == 0 || path.IndexOf('/') >= 0) return null;
             if (!Regex.IsMatch(path, @"^[A-Za-z0-9_.%-]{2,80}$")) return null;
             return Uri.UnescapeDataString(path);
@@ -805,7 +833,7 @@ internal static class Program
             string roomPage = ScRoomFromUrl(url);
             if (roomPage != null)
             {
-                ScSetSource(url.Split('#')[0].TrimEnd('/'));
+                ScSetSource(url.Split('#')[0].TrimEnd(new[] { '/' }));
                 return ScInitFromPage(ScPageUrl);
             }
             var idm = Regex.Match(url, @"/(?:hls/)?(\d+)(?:/master)?/", RegexOptions.IgnoreCase);
@@ -855,7 +883,7 @@ internal static class Program
         {
             char[] a = enc.ToCharArray();
             Array.Reverse(a);
-            string b64 = new string(a).TrimEnd('=');
+            string b64 = new string(a).TrimEnd(new[] { '=' });
             while (b64.Length % 4 != 0) b64 += "=";
             byte[] data = Convert.FromBase64String(b64);
             byte[] key;
@@ -1002,7 +1030,7 @@ internal static class Program
                 if (string.IsNullOrWhiteSpace(d)) continue;
                 try
                 {
-                    string f = Path.Combine(d.Trim().Trim('"'), "ffmpeg.exe");
+                    string f = Path.Combine(d.Trim().Trim(new[] { '"' }), "ffmpeg.exe");
                     if (File.Exists(f)) return f;
                 }
                 catch { }
@@ -1437,7 +1465,7 @@ internal static class Program
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
 
-    enum SetupAction { None, Install, Uninstall }
+    enum SetupAction { None, Install, Uninstall, FixSharedShortcuts }
 
     static bool IsSetupFlag(string a, string name)
     {
@@ -1463,7 +1491,31 @@ internal static class Program
             message = (action == SetupAction.Uninstall ? "Uninstall" : "Setup") + " failed:\n" +
                       ex.GetType().Name + ": " + ex.Message;
         }
+        ShowOrLog(ok, message, action == SetupAction.Install);
+        return ok ? 0 : 1;
+    }
+
+    // Shows the setup result. For a successful install, shared GridPlayer
+    // shortcuts that still need fixing are offered here (question box, then an
+    // elevated --fix-shortcuts run that changes only those shortcuts).
+    static void ShowOrLog(bool ok, string message, bool offerSharedShortcuts)
+    {
         string log = Environment.GetEnvironmentVariable("GRIDPLAYER_SETUP_LOG");
+        if (offerSharedShortcuts && ok)
+        {
+            try
+            {
+                List<ShortcutInfo> shared = SharedShortcutsNeedingFix();
+                string status = null;
+                if (shared.Count > 0) status = OfferSharedShortcutFix(shared);
+                string section = DescribeSharedShortcuts(status);
+                if (section.Length > 0) message = message.TrimEnd(new[] { '\n' }) + "\n" + section;
+            }
+            catch (Exception ex)
+            {
+                message = message.TrimEnd(new[] { '\n' }) + "\n  Could not check the shared GridPlayer shortcuts: " + ex.Message + "\n  " + ManualShortcutFix + "\n";
+            }
+        }
         if (!string.IsNullOrEmpty(log))
         {
             // Testing only: record the result instead of showing the message box.
@@ -1479,7 +1531,6 @@ internal static class Program
             }
             catch { }
         }
-        return ok ? 0 : 1;
     }
 
     static string SelfPath()
@@ -1550,7 +1601,18 @@ internal static class Program
         string warn = LocationWarning(self);
         if (warn != null)
             sb.Append("\n").Append(warn).Append("\n");
+        sb.Append("\nGridPlayer shortcuts (YouTube fix: \"Start in\" = %TEMP%):\n");
+        try
+        {
+            ShortcutReport rep = FixUserShortcutsAndListShared();
+            sb.Append(rep.Notes).Append(rep.User);
+        }
+        catch (Exception ex)
+        {
+            sb.Append("  Could not check the shortcuts: ").Append(ex.Message).Append("\n");
+        }
         sb.Append("\nTo undo later, run:  GridPlayerOpen.exe --uninstall");
+        sb.Append("\n(Uninstall does not change GridPlayer's shortcuts.)");
         message = sb.ToString();
         return true;
     }
@@ -1576,6 +1638,8 @@ internal static class Program
         else
             message = "Uninstall worked.\n\nThe gridplayer: protocol was removed for your Windows user." +
                       (string.IsNullOrEmpty(before) ? "" : "\n\nRemoved command:\n" + before);
+        message += "\n\nGridPlayer's shortcuts were not changed. If setup set their \"Start in\" to %TEMP%, " +
+                   "that stays (it does no harm). To undo it, set \"Start in\" back to the GridPlayer install folder in the shortcut's Properties.";
         return true;
     }
 
@@ -1623,13 +1687,13 @@ internal static class Program
                                     if (dn == null || dn.IndexOf("GridPlayer", StringComparison.OrdinalIgnoreCase) < 0) continue;
                                     string loc = e.GetValue("InstallLocation") as string;
                                     if (!string.IsNullOrEmpty(loc))
-                                        candidates.Add(Path.Combine(loc.Trim().Trim('"'), "GridPlayer.exe"));
+                                        candidates.Add(Path.Combine(loc.Trim().Trim(new[] { '"' }), "GridPlayer.exe"));
                                     string icon = e.GetValue("DisplayIcon") as string;
                                     if (!string.IsNullOrEmpty(icon))
                                     {
-                                        icon = icon.Trim().Trim('"');
+                                        icon = icon.Trim().Trim(new[] { '"' });
                                         int comma = icon.LastIndexOf(',');
-                                        if (comma > 2) icon = icon.Substring(0, comma).Trim('"');
+                                        if (comma > 2) icon = icon.Substring(0, comma).Trim(new[] { '"' });
                                         if (icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) candidates.Add(icon);
                                     }
                                 }
@@ -1654,7 +1718,7 @@ internal static class Program
             foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
             {
                 if (string.IsNullOrWhiteSpace(d)) continue;
-                try { candidates.Add(Path.Combine(d.Trim().Trim('"'), "GridPlayer.exe")); } catch { }
+                try { candidates.Add(Path.Combine(d.Trim().Trim(new[] { '"' }), "GridPlayer.exe")); } catch { }
             }
         }
         catch { }
@@ -1684,4 +1748,503 @@ internal static class Program
         catch { }
         return null;
     }
+
+    // %TEMP%\GridPlayer, created if needed; null if it can't be created or written.
+    static string WritableWorkDir()
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string probe = Path.Combine(dir, "wd-" + Guid.NewGuid().ToString("N") + ".tmp");
+            using (File.Create(probe)) { }
+            File.Delete(probe);
+            return dir;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ---- GridPlayer shortcuts: set "Start in" to the literal %TEMP% ----
+    // yt-dlp's format check for newly uploaded YouTube videos writes a temp file
+    // in GridPlayer's working folder. The GridPlayer shortcuts' "Start in" is the
+    // install folder (C:\Program Files\GridPlayer), which normal users can't write
+    // to. A .lnk stores "%TEMP%" as-is in its WORKING_DIR string and Windows
+    // expands it when the shortcut is launched, so each user gets their own temp
+    // folder.
+    const string ShortcutWorkDir = "%TEMP%";
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    class ShellLinkCoClass { }
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cch);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cch);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cch);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cch, out int piIcon);
+        int SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport, Guid("0000010B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPersistFile
+    {
+        void GetClassID(out Guid pClassID);
+        [PreserveSig] int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+    }
+
+    class ShortcutPlace
+    {
+        public string Label;
+        public string Dir;
+        public bool Shared;   // all users (ProgramData / Public): needs admin to change
+    }
+
+    class ShortcutInfo
+    {
+        public string Path;
+        public string Label;
+        public bool Shared;
+        public string Target;
+        public string StoredWorkDir;   // as stored in the .lnk (unexpanded)
+    }
+
+    static List<ShortcutPlace> ShortcutPlaces()
+    {
+        var list = new List<ShortcutPlace>();
+        AddPlace(list, "All-users Start menu", Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), true);
+        AddPlace(list, "Public desktop", Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), true);
+        AddPlace(list, "Your Start menu", Environment.GetFolderPath(Environment.SpecialFolder.Programs), false);
+        AddPlace(list, "Your desktop", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), false);
+        try
+        {
+            string oneDrive = Environment.GetEnvironmentVariable("OneDrive");
+            if (!string.IsNullOrEmpty(oneDrive)) AddPlace(list, "Your desktop (OneDrive)", Path.Combine(oneDrive, "Desktop"), false);
+        }
+        catch { }
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            AddPlace(list, "Taskbar pins", Path.Combine(appData, @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"), false);
+        }
+        catch { }
+        return list;
+    }
+
+    static void AddPlace(List<ShortcutPlace> list, string label, string dir, bool shared)
+    {
+        if (string.IsNullOrEmpty(dir)) return;
+        try { dir = Path.GetFullPath(dir).TrimEnd(new[] { '\\' }); } catch { return; }
+        foreach (ShortcutPlace p in list)
+            if (string.Equals(p.Dir, dir, StringComparison.OrdinalIgnoreCase)) return;
+        list.Add(new ShortcutPlace { Label = label, Dir = dir, Shared = shared });
+    }
+
+    static List<ShortcutInfo> FindGridPlayerShortcuts()
+    {
+        var found = new List<ShortcutInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ShortcutPlace place in ShortcutPlaces())
+        {
+            string[] files;
+            try
+            {
+                if (!Directory.Exists(place.Dir)) continue;
+                files = Directory.GetFiles(place.Dir, "*.lnk", SearchOption.AllDirectories);
+            }
+            catch { continue; }
+            foreach (string f in files)
+            {
+                if (!seen.Add(f)) continue;
+                string target = ShortcutTarget(f);
+                if (target == null) continue;
+                string name;
+                try { name = Path.GetFileName(Environment.ExpandEnvironmentVariables(target)); } catch { continue; }
+                if (!string.Equals(name, "GridPlayer.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                found.Add(new ShortcutInfo
+                {
+                    Path = f,
+                    Label = place.Label,
+                    Shared = place.Shared,
+                    Target = target,
+                    StoredWorkDir = LnkStoredWorkingDir(f)
+                });
+            }
+        }
+        return found;
+    }
+
+    static string ShortcutTarget(string lnk)
+    {
+        object o = null;
+        try
+        {
+            o = new ShellLinkCoClass();
+            var pf = (IPersistFile)o;
+            pf.Load(lnk, 0);   // STGM_READ
+            var sl = (IShellLinkW)o;
+            var sb = new StringBuilder(1024);
+            sl.GetPath(sb, sb.Capacity, IntPtr.Zero, 0x4);   // SLGP_RAWPATH: keep env vars
+            return sb.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (o != null) { try { Marshal.ReleaseComObject(o); } catch { } }
+        }
+    }
+
+    // Reads the WORKING_DIR string straight from the .lnk file ([MS-SHLLINK]),
+    // so environment variables are seen exactly as stored.
+    static string LnkStoredWorkingDir(string lnk)
+    {
+        try
+        {
+            byte[] b = File.ReadAllBytes(lnk);
+            if (b.Length < 76 || BitConverter.ToUInt32(b, 0) != 0x4C) return null;
+            uint flags = BitConverter.ToUInt32(b, 20);
+            bool unicode = (flags & 0x80) != 0;
+            int off = 76;
+            if ((flags & 0x1) != 0) off += 2 + BitConverter.ToUInt16(b, off);      // LinkTargetIDList
+            if ((flags & 0x2) != 0) off += (int)BitConverter.ToUInt32(b, off);     // LinkInfo
+            int[] order = { 0x4, 0x8, 0x10, 0x20, 0x40 };   // NAME, RELATIVE_PATH, WORKING_DIR, ARGUMENTS, ICON
+            foreach (int bit in order)
+            {
+                if ((flags & bit) == 0) continue;
+                int count = BitConverter.ToUInt16(b, off);
+                off += 2;
+                int bytes = unicode ? count * 2 : count;
+                if (bit == 0x10)
+                    return unicode ? Encoding.Unicode.GetString(b, off, bytes) : Encoding.Default.GetString(b, off, bytes);
+                off += bytes;
+            }
+            return "";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static bool IsTempWorkDir(string stored)
+    {
+        if (stored == null) return false;
+        string s = stored.Trim().Trim(new[] { '"' }).TrimEnd(new[] { '\\' });
+        return string.Equals(s, ShortcutWorkDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Sets the shortcut's working directory to "%TEMP%" and reads it back from
+    // the file. Returns null on success, otherwise the error.
+    static string SetShortcutWorkDir(string lnk)
+    {
+        object o = null;
+        try
+        {
+            o = new ShellLinkCoClass();
+            var pf = (IPersistFile)o;
+            pf.Load(lnk, 0x2);   // STGM_READWRITE
+            var sl = (IShellLinkW)o;
+            // Clear the link's icon location first: when a shortcut has no icon of
+            // its own, IShellLink fills the icon location in with the target path
+            // while loading, and Save would then store that as an explicit icon.
+            var iconBuf = new StringBuilder(1024);
+            int iconIndex;
+            sl.GetIconLocation(iconBuf, iconBuf.Capacity, out iconIndex);
+            bool hadIcon = LnkHasIconLocation(lnk);
+            if (!hadIcon) sl.SetIconLocation("", 0);
+            sl.SetWorkingDirectory(ShortcutWorkDir);
+            pf.Save(lnk, true);
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+        finally
+        {
+            if (o != null) { try { Marshal.ReleaseComObject(o); } catch { } }
+        }
+        string stored = LnkStoredWorkingDir(lnk);
+        if (!IsTempWorkDir(stored))
+            return "the shortcut still stores \"" + (stored ?? "?") + "\" as its Start in folder";
+        return null;
+    }
+
+    // True if the .lnk has a stored ICON_LOCATION string (HasIconLocation = 0x40).
+    static bool LnkHasIconLocation(string lnk)
+    {
+        try
+        {
+            byte[] b = File.ReadAllBytes(lnk);
+            if (b.Length < 76) return false;
+            return (BitConverter.ToUInt32(b, 20) & 0x40) != 0;
+        }
+        catch { return false; }
+    }
+
+    static bool IsElevated()
+    {
+        try
+        {
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
+    }
+
+    const string ManualShortcutFix =
+        "Manual fix: right-click the GridPlayer shortcut > Properties > Shortcut tab > " +
+        "set \"Start in\" to %TEMP% > OK. Do this for the Start menu and desktop shortcuts. " +
+        "Then close GridPlayer and start it again from that shortcut.";
+
+    class ShortcutReport
+    {
+        public readonly StringBuilder User = new StringBuilder();
+        public readonly StringBuilder Shared = new StringBuilder();
+        public readonly List<ShortcutInfo> SharedTodo = new List<ShortcutInfo>();
+        public readonly StringBuilder Notes = new StringBuilder();
+    }
+
+    // Non-elevated setup: fixes per-user shortcuts silently, lists shared ones
+    // that still need fixing (those are fixed later, elevated, after asking).
+    static ShortcutReport FixUserShortcutsAndListShared()
+    {
+        var r = new ShortcutReport();
+        List<ShortcutInfo> all = FindGridPlayerShortcuts();
+        int userAlready = 0, sharedAlready = 0;
+        var userTodo = new List<ShortcutInfo>();
+        foreach (ShortcutInfo s in all)
+        {
+            if (s.Shared)
+            {
+                if (IsTempWorkDir(s.StoredWorkDir)) sharedAlready++;
+                else r.SharedTodo.Add(s);
+            }
+            else
+            {
+                if (IsTempWorkDir(s.StoredWorkDir)) userAlready++;
+                else userTodo.Add(s);
+            }
+        }
+        if (all.Count == 0)
+        {
+            r.Notes.Append("  No GridPlayer shortcuts were found in the Start menus, desktops or taskbar pins.\n");
+            return r;
+        }
+        if (userAlready > 0 || userTodo.Count > 0)
+        {
+            r.User.Append("  Your own GridPlayer shortcuts:\n");
+            if (userAlready > 0)
+                r.User.Append("    ").Append(userAlready).Append(" already start in %TEMP%.\n");
+            foreach (ShortcutInfo s in userTodo)
+            {
+                string err = SetShortcutWorkDir(s.Path);
+                if (err == null)
+                    r.User.Append("    Fixed: ").Append(s.Path).Append("  (Start in: ").Append(Describe(s.StoredWorkDir)).Append(" -> %TEMP%)\n");
+                else
+                    r.User.Append("    Not changed: ").Append(s.Path).Append("  (").Append(err).Append(")\n");
+            }
+        }
+        return r;
+    }
+
+    static string Describe(string stored)
+    {
+        return string.IsNullOrEmpty(stored) ? "empty = GridPlayer's own folder" : stored;
+    }
+
+    // Shared-shortcut section of the setup message, from the current state.
+    // status = outcome of the admin question (null if nothing needed fixing).
+    static string DescribeSharedShortcuts(string status)
+    {
+        var sb = new StringBuilder();
+        int already = 0;
+        var todo = new List<ShortcutInfo>();
+        foreach (ShortcutInfo s in FindGridPlayerShortcuts())
+        {
+            if (!s.Shared) continue;
+            if (IsTempWorkDir(s.StoredWorkDir)) already++;
+            else todo.Add(s);
+        }
+        if (already == 0 && todo.Count == 0 && status == null) return "";
+        sb.Append("  Shared GridPlayer shortcuts (all-users Start menu, Public desktop):\n");
+        if (already > 0) sb.Append("    ").Append(already).Append(" start in %TEMP%.\n");
+        foreach (ShortcutInfo s in todo)
+            sb.Append("    Not changed: ").Append(s.Path).Append("  (Start in: ").Append(Describe(s.StoredWorkDir)).Append(")\n");
+        if (status != null)
+            foreach (string line in status.TrimEnd(new[] { '\n' }).Split('\n'))
+                sb.Append("    ").Append(line).Append("\n");
+        return sb.ToString();
+    }
+
+    // Elevated --fix-shortcuts: fixes only the shared shortcuts.
+    static int FixSharedShortcuts(StringBuilder sb)
+    {
+        int failed = 0, already = 0;
+        var todo = new List<ShortcutInfo>();
+        foreach (ShortcutInfo s in FindGridPlayerShortcuts())
+        {
+            if (!s.Shared) continue;
+            if (IsTempWorkDir(s.StoredWorkDir)) already++;
+            else todo.Add(s);
+        }
+        if (already > 0) sb.Append(already).Append(" already started in %TEMP%.\n");
+        if (already == 0 && todo.Count == 0) sb.Append("No shared GridPlayer shortcuts were found.\n");
+        foreach (ShortcutInfo s in todo)
+        {
+            string err = SetShortcutWorkDir(s.Path);
+            if (err == null)
+                sb.Append("Fixed: ").Append(s.Path).Append("  (Start in: ").Append(Describe(s.StoredWorkDir)).Append(" -> %TEMP%)\n");
+            else
+            {
+                failed++;
+                sb.Append("Not changed: ").Append(s.Path).Append("  (").Append(err).Append(")\n");
+            }
+        }
+        return failed;
+    }
+
+    static List<ShortcutInfo> SharedShortcutsNeedingFix()
+    {
+        var list = new List<ShortcutInfo>();
+        foreach (ShortcutInfo s in FindGridPlayerShortcuts())
+            if (s.Shared && !IsTempWorkDir(s.StoredWorkDir)) list.Add(s);
+        return list;
+    }
+
+    // Asks, then relaunches this exe elevated with --fix-shortcuts (only that).
+    // Returns a status line for the setup message.
+    static string OfferSharedShortcutFix(List<ShortcutInfo> shared)
+    {
+        var q = new StringBuilder();
+        q.Append("Fix GridPlayer's shared shortcuts? Windows will ask for admin.\n\n");
+        q.Append("These shortcuts start GridPlayer in its install folder, which normal users can't write to. ");
+        q.Append("YouTube videos uploaded in the last 2 days then fail with \"Permission denied\". ");
+        q.Append("The fix sets their \"Start in\" folder to %TEMP%, which Windows expands to each user's own temp folder.\n\n");
+        foreach (ShortcutInfo s in shared)
+            q.Append("  ").Append(s.Path).Append("\n");
+        int answer = MessageBoxYesNo(q.ToString());
+        if (answer != 6)   // IDYES
+            return "Not changed: you chose No.\n" + ManualShortcutFix;
+
+        try
+        {
+            var psi = new ProcessStartInfo();
+            psi.FileName = SelfPath();
+            string report = Path.Combine(Path.GetTempPath(), "GridPlayerOpen-shortcuts-" + Guid.NewGuid().ToString("N") + ".txt");
+            psi.Arguments = "--fix-shortcuts --report \"" + report + "\"";
+            psi.Verb = "runas";
+            psi.UseShellExecute = true;
+            using (Process p = Process.Start(psi))
+            {
+                if (p == null) return "The elevated setup did not start.\n" + ManualShortcutFix;
+                p.WaitForExit();
+                string detail = ReadAndDeleteReport(report);
+                if (p.ExitCode == 0)
+                    return detail ?? "Fixed by the elevated setup.";
+                return (detail ?? "The elevated setup could not fix all of them.") + "\n" + ManualShortcutFix;
+            }
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            if (ex.NativeErrorCode == 1223)   // ERROR_CANCELLED: UAC declined
+                return "Not changed: the admin prompt was cancelled.\n" + ManualShortcutFix;
+            return "Not changed: " + ex.Message + ".\n" + ManualShortcutFix;
+        }
+        catch (Exception ex)
+        {
+            return "Not changed: " + ex.Message + ".\n" + ManualShortcutFix;
+        }
+    }
+
+    static int MessageBoxYesNo(string text)
+    {
+        string log = Environment.GetEnvironmentVariable("GRIDPLAYER_SETUP_LOG");
+        if (!string.IsNullOrEmpty(log))
+        {
+            // Testing only: GRIDPLAYER_SETUP_ANSWER=yes|no answers without a dialog.
+            string a = Environment.GetEnvironmentVariable("GRIDPLAYER_SETUP_ANSWER") ?? "";
+            try { File.AppendAllText(log, "[question] " + text + "\n[answer] " + a + "\n"); } catch { }
+            return string.Equals(a, "yes", StringComparison.OrdinalIgnoreCase) ? 6 : 7;
+        }
+        try
+        {
+            // MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST
+            return MessageBoxW(IntPtr.Zero, text, SetupTitle, 0x4u | 0x20u | 0x10000u | 0x40000u);
+        }
+        catch { return 7; }
+    }
+
+    // Elevated helper: fixes only the shared shortcuts.
+    static int RunFixSharedShortcuts()
+    {
+        var sb = new StringBuilder();
+        bool ok;
+        if (!IsElevated())
+        {
+            ok = false;
+            sb.Append("Not running as administrator, so the shared shortcuts were not changed.\n").Append(ManualShortcutFix);
+        }
+        else
+        {
+            try
+            {
+                int failed = FixSharedShortcuts(sb);
+                ok = failed == 0;
+                if (sb.Length == 0) sb.Append("No shared GridPlayer shortcuts needed changing.\n");
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                sb.Append("Could not fix the shared shortcuts: ").Append(ex.Message).Append("\n").Append(ManualShortcutFix);
+            }
+        }
+        string text = sb.ToString();
+        if (!string.IsNullOrEmpty(shortcutReportFile))
+        {
+            // Launched by the setup: hand the result back, no second message box.
+            try { File.WriteAllText(shortcutReportFile, text, new UTF8Encoding(false)); } catch { }
+            return ok ? 0 : 1;
+        }
+        ShowOrLog(ok, text, false);
+        return ok ? 0 : 1;
+    }
+
+    static string shortcutReportFile;
+
+    static string ReadAndDeleteReport(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            string t = File.ReadAllText(path);
+            try { File.Delete(path); } catch { }
+            t = t.Trim();
+            return t.Length == 0 ? null : t;
+        }
+        catch { return null; }
+    }
+
 }

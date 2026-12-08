@@ -4,7 +4,7 @@ Install steps are in the top-level [README](../README.md#companion-app). This fo
 
 | Folder | What it is |
 |--------|------------|
-| [windows](windows) | `GridPlayerOpen.exe` (1.9.0.0) and its source. Double-click the exe to register the `gridplayer:` protocol, `GridPlayerOpen.exe --uninstall` to remove it. Also a PowerShell/VBScript fallback launcher |
+| [windows](windows) | `GridPlayerOpen.exe` (1.9.1.0) and its source. Double-click the exe to register the `gridplayer:` protocol, `GridPlayerOpen.exe --uninstall` to remove it. Also a PowerShell/VBScript fallback launcher |
 | [macos](macos) | AppleScript launcher and register/unregister scripts (untested) |
 | [linux](linux) | Shell launcher, `.desktop` registration, and unregister script |
 | [shared](shared) | Cross-platform Python helpers (`gridplayer-referer.py`, `gridplayer-stripchat.py`, `gridplayer-mux.py`), copied by the macOS and Linux register scripts |
