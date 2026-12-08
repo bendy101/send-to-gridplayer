@@ -8,14 +8,15 @@ using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Collections.Generic;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("GridPlayerOpen")]
 [assembly: AssemblyProduct("GridPlayerOpen")]
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.8.1.0")]
-[assembly: AssemblyFileVersion("1.8.1.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyFileVersion("1.9.0.0")]
 
 internal static class Program
 {
@@ -36,22 +37,42 @@ internal static class Program
     {
         bool dryRun = string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_DRY_RUN"), "1", StringComparison.Ordinal);
         string raw = null;
+        SetupAction setup = SetupAction.None;
+        bool anyArg = false;
         if (args != null)
         {
             foreach (string a in args)
             {
                 if (a == null) continue;
+                anyArg = true;
                 if (string.Equals(a, "--dry-run", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(a, "/dry-run", StringComparison.OrdinalIgnoreCase))
                 {
                     dryRun = true;
                     continue;
                 }
+                if (IsSetupFlag(a, "install"))
+                {
+                    if (setup == SetupAction.None) setup = SetupAction.Install;
+                    continue;
+                }
+                if (IsSetupFlag(a, "uninstall"))
+                {
+                    setup = SetupAction.Uninstall;
+                    continue;
+                }
                 if (raw == null) raw = a;
             }
         }
+        // A gridplayer: link (protocol launch) always wins, so link handling is unchanged.
+        // With no link: --uninstall removes the protocol, --install or a plain
+        // double-click (no arguments at all) registers it.
         if (string.IsNullOrEmpty(raw))
+        {
+            if (setup == SetupAction.None && !anyArg) setup = SetupAction.Install;
+            if (setup != SetupAction.None) return RunSetup(setup);
             return 0;
+        }
 
         if (raw.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
             raw = raw.Substring(Prefix.Length);
@@ -986,6 +1007,8 @@ internal static class Program
                 }
                 catch { }
             }
+            string alt = @"C:\Program Files\Media\ffmpeg\bin\ffmpeg.exe";
+            if (File.Exists(alt)) return alt;
         }
         catch { }
         return null;
@@ -1400,5 +1423,265 @@ internal static class Program
         {
             return text;
         }
+    }
+
+    // ---- Setup: register / unregister the gridplayer: protocol (current user) ----
+    // Replaces the old register-/unregister-gridplayer-protocol.ps1 scripts, which
+    // many users can't run because of the PowerShell execution policy.
+    // Double-click (no arguments) or --install registers; --uninstall removes.
+    const string ProtocolKey = @"Software\Classes\gridplayer";
+    const string ProtocolCommandKey = @"Software\Classes\gridplayer\shell\open\command";
+    const string ProtocolDescription = "URL:GridPlayer Protocol";
+    const string SetupTitle = "Send to GridPlayer setup";
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
+
+    enum SetupAction { None, Install, Uninstall }
+
+    static bool IsSetupFlag(string a, string name)
+    {
+        return string.Equals(a, "--" + name, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(a, "/" + name, StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(a, "-" + name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static int RunSetup(SetupAction action)
+    {
+        bool ok;
+        string message;
+        try
+        {
+            if (action == SetupAction.Uninstall)
+                ok = UninstallProtocol(out message);
+            else
+                ok = InstallProtocol(out message);
+        }
+        catch (Exception ex)
+        {
+            ok = false;
+            message = (action == SetupAction.Uninstall ? "Uninstall" : "Setup") + " failed:\n" +
+                      ex.GetType().Name + ": " + ex.Message;
+        }
+        string log = Environment.GetEnvironmentVariable("GRIDPLAYER_SETUP_LOG");
+        if (!string.IsNullOrEmpty(log))
+        {
+            // Testing only: record the result instead of showing the message box.
+            try { File.WriteAllText(log, (ok ? "OK" : "FAILED") + "\n" + message + "\n", new UTF8Encoding(false)); } catch { }
+        }
+        else
+        {
+            try
+            {
+                uint flags = 0x00000000u | 0x00010000u | 0x00040000u | (ok ? 0x00000040u : 0x00000010u);
+                // MB_OK | MB_SETFOREGROUND | MB_TOPMOST | (information or error icon)
+                MessageBoxW(IntPtr.Zero, message, SetupTitle, flags);
+            }
+            catch { }
+        }
+        return ok ? 0 : 1;
+    }
+
+    static string SelfPath()
+    {
+        // Assembly location = this .exe on .NET Framework. (Process.MainModule would
+        // be the host if the assembly were ever run by one, e.g. mono.)
+        try
+        {
+            string f = Assembly.GetExecutingAssembly().Location;
+            if (!string.IsNullOrEmpty(f) && f.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                !Path.GetFileName(f).StartsWith("mono", StringComparison.OrdinalIgnoreCase))
+                return Path.GetFullPath(f);
+        }
+        catch { }
+        try
+        {
+            using (Process p = Process.GetCurrentProcess())
+            {
+                string f = p.MainModule.FileName;
+                if (!string.IsNullOrEmpty(f)) return Path.GetFullPath(f);
+            }
+        }
+        catch { }
+        return Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+    }
+
+    static bool InstallProtocol(out string message)
+    {
+        string self = SelfPath();
+        string command = "\"" + self + "\" \"%1\"";
+        string previous = ReadProtocolCommand();
+
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(ProtocolKey))
+        {
+            if (k == null) throw new InvalidOperationException("Could not open HKCU\\" + ProtocolKey);
+            k.SetValue("", ProtocolDescription, RegistryValueKind.String);
+            k.SetValue("URL Protocol", "", RegistryValueKind.String);
+        }
+        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(ProtocolCommandKey))
+        {
+            if (k == null) throw new InvalidOperationException("Could not open HKCU\\" + ProtocolCommandKey);
+            k.SetValue("", command, RegistryValueKind.String);
+        }
+
+        // Read back to confirm what Windows will use.
+        string written = ReadProtocolCommand();
+        if (!string.Equals(written, command, StringComparison.Ordinal))
+        {
+            message = "Setup failed: the gridplayer: protocol could not be verified after writing it.\n\n" +
+                      "Expected: " + command + "\nFound: " + (written ?? "(nothing)");
+            return false;
+        }
+
+        string player = FindGridPlayer();
+        var sb = new StringBuilder();
+        sb.Append("Setup worked.\n\n");
+        sb.Append("The gridplayer: protocol is registered for your Windows user (no admin needed).\n\n");
+        sb.Append("Links from the extension will open:\n").Append(self).Append("\n\n");
+        sb.Append("Registered command:\n").Append(command).Append("\n\n");
+        if (!string.IsNullOrEmpty(previous) && !string.Equals(previous, command, StringComparison.OrdinalIgnoreCase))
+            sb.Append("Previous command (replaced):\n").Append(previous).Append("\n\n");
+        if (player != null)
+            sb.Append("GridPlayer found:\n").Append(player).Append("\n");
+        else
+            sb.Append("Warning: GridPlayer.exe was not found (looked in the default install folder, " +
+                      "the uninstall entries and PATH). The protocol is registered, but links will not " +
+                      "open until GridPlayer is installed in C:\\Program Files\\GridPlayer.\n");
+        string warn = LocationWarning(self);
+        if (warn != null)
+            sb.Append("\n").Append(warn).Append("\n");
+        sb.Append("\nTo undo later, run:  GridPlayerOpen.exe --uninstall");
+        message = sb.ToString();
+        return true;
+    }
+
+    static bool UninstallProtocol(out string message)
+    {
+        string before = ReadProtocolCommand();
+        bool existed;
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ProtocolKey))
+            existed = k != null;
+        if (existed)
+            Registry.CurrentUser.DeleteSubKeyTree(ProtocolKey, false);
+        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ProtocolKey))
+        {
+            if (k != null)
+            {
+                message = "Uninstall failed: HKCU\\" + ProtocolKey + " still exists.";
+                return false;
+            }
+        }
+        if (!existed)
+            message = "Nothing to remove: the gridplayer: protocol was not registered for your Windows user.";
+        else
+            message = "Uninstall worked.\n\nThe gridplayer: protocol was removed for your Windows user." +
+                      (string.IsNullOrEmpty(before) ? "" : "\n\nRemoved command:\n" + before);
+        return true;
+    }
+
+    static string ReadProtocolCommand()
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ProtocolCommandKey))
+            {
+                if (k == null) return null;
+                return k.GetValue("", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Only used for the setup message. Protocol launches still start the
+    // hard-coded PlayerPath, exactly as before.
+    static string FindGridPlayer()
+    {
+        if (File.Exists(PlayerPath)) return PlayerPath;
+        var candidates = new List<string>();
+        foreach (RegistryKey root in new[] { Registry.LocalMachine, Registry.CurrentUser })
+        {
+            foreach (string sub in new[] {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" })
+            {
+                try
+                {
+                    using (RegistryKey u = root.OpenSubKey(sub))
+                    {
+                        if (u == null) continue;
+                        foreach (string name in u.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey e = u.OpenSubKey(name))
+                                {
+                                    if (e == null) continue;
+                                    string dn = e.GetValue("DisplayName") as string;
+                                    if (dn == null || dn.IndexOf("GridPlayer", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                    string loc = e.GetValue("InstallLocation") as string;
+                                    if (!string.IsNullOrEmpty(loc))
+                                        candidates.Add(Path.Combine(loc.Trim().Trim('"'), "GridPlayer.exe"));
+                                    string icon = e.GetValue("DisplayIcon") as string;
+                                    if (!string.IsNullOrEmpty(icon))
+                                    {
+                                        icon = icon.Trim().Trim('"');
+                                        int comma = icon.LastIndexOf(',');
+                                        if (comma > 2) icon = icon.Substring(0, comma).Trim('"');
+                                        if (icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) candidates.Add(icon);
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        try
+        {
+            string pf86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)");
+            if (!string.IsNullOrEmpty(pf86)) candidates.Add(Path.Combine(pf86, @"GridPlayer\GridPlayer.exe"));
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(local)) candidates.Add(Path.Combine(local, @"Programs\GridPlayer\GridPlayer.exe"));
+        }
+        catch { }
+        try
+        {
+            foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            {
+                if (string.IsNullOrWhiteSpace(d)) continue;
+                try { candidates.Add(Path.Combine(d.Trim().Trim('"'), "GridPlayer.exe")); } catch { }
+            }
+        }
+        catch { }
+        foreach (string c in candidates)
+        {
+            try { if (File.Exists(c)) return c; } catch { }
+        }
+        return null;
+    }
+
+    static string LocationWarning(string self)
+    {
+        try
+        {
+            char sep = Path.DirectorySeparatorChar;
+            string dir = (Path.GetDirectoryName(self) ?? "") + sep;
+            string temp = Path.GetTempPath();
+            if (!temp.EndsWith(sep.ToString())) temp += sep;
+            bool inTemp = dir.StartsWith(temp, StringComparison.OrdinalIgnoreCase);
+            bool inDownloads = dir.IndexOf(sep + "Downloads" + sep, StringComparison.OrdinalIgnoreCase) >= 0;
+            bool inZip = dir.IndexOf(".zip" + sep, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (inTemp || inDownloads || inZip)
+                return "Note: this program is running from a Downloads or temporary folder. " +
+                       "Move it to a permanent folder (for example %LOCALAPPDATA%\\GridPlayerOpen) and " +
+                       "double-click it there again, otherwise links stop working once it is moved or deleted.";
+        }
+        catch { }
+        return null;
     }
 }
