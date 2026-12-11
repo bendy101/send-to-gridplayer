@@ -386,3 +386,53 @@ console.log('all route tests passed');
   assert.ok(bg.includes("const MENU_TITLE_SEND = 'Open in GridPlayer';"));
   console.log('Open Source Page 1.11.8 helper tests passed');
 }
+
+// ---------- 1.11.9: #gp_source=<page> on sniffed/direct streams ----------
+{
+  const g = { URL, console, decodeURIComponent, encodeURIComponent,
+    isHttpUrl: (u) => !!u && /^https?:/i.test(u),
+    looksLikeStream: (u) => /\.(m3u8?|mpd|mp4|webm)(\?|#|$)/i.test(u || '') };
+  vm.createContext(g);
+  vm.runInContext(['isCleanHttpUrl', 'stripGpSource', 'withGpSource', 'sourcePageForTarget', 'extractSourceFromFragment']
+    .map(extractFn).join('\n'), g);
+  const S = 'https://cdn.example/v/clip.m3u8';
+  const P = 'https://page.example/videos/clip?a=1&b=2';
+  const enc = encodeURIComponent(P);
+
+  // appending
+  assert.strictEqual(g.withGpSource(S, P), S + '#gp_source=' + enc);
+  assert.strictEqual(g.withGpSource(S + '#t=10', P), S + '#t=10&gp_source=' + enc);
+  assert.strictEqual(g.withGpSource(S + '#gp_referer=https%3A%2F%2Fpage.example%2F', P),
+    S + '#gp_referer=https%3A%2F%2Fpage.example%2F&gp_source=' + enc);
+  assert.strictEqual(g.withGpSource(S + '#gp_source=https%3A%2F%2Fold.example%2F', P), S + '#gp_source=' + enc);
+  // not appended when stream === page (fragment ignored), or bad source
+  assert.strictEqual(g.withGpSource(P, P), P);
+  assert.strictEqual(g.withGpSource(P + '#x', P), P + '#x');
+  assert.strictEqual(g.withGpSource(S, 'javascript:alert(1)'), S);
+  assert.strictEqual(g.withGpSource(S, null), S);
+  // clipboard stripping
+  assert.strictEqual(g.stripGpSource(S + '#gp_source=' + enc), S);
+  assert.strictEqual(g.stripGpSource(S + '#gp_referer=r&gp_source=' + enc), S + '#gp_referer=r');
+
+  // source page choice
+  assert.strictEqual(g.sourcePageForTarget({ url: P }, { pageUrl: 'https://other.example/' }, {}), P);
+  assert.strictEqual(g.sourcePageForTarget({ url: S, onMedia: true }, { pageUrl: P }, { url: P }), P);
+  assert.strictEqual(g.sourcePageForTarget({ url: S }, {}, { url: 'chrome://newtab' }), null);
+
+  // reading
+  const ex = g.extractSourceFromFragment;
+  assert.strictEqual(ex(S + '#gp_source=' + enc), P);
+  assert.strictEqual(ex(S + '#gp_referer=r&gp_source=' + enc), P);
+  assert.strictEqual(ex(S + '#gp_source=https://page.example/videos/clip?a=1'), 'https://page.example/videos/clip?a=1'); // unencoded value
+  assert.strictEqual(ex('chrome-extension://abc/p.html#' + S + '#gp_source=' + enc), P);
+  assert.strictEqual(ex('chrome-extension://abc/p.html?src=' + encodeURIComponent(S + '#gp_source=' + enc)), P);
+  assert.strictEqual(ex('chrome-extension://abc/p.html#' + encodeURIComponent(encodeURIComponent(S + '#gp_source=' + enc))), P);
+  assert.strictEqual(ex(S + '#gp_source=javascript%3Aalert(1)'), null);
+  assert.strictEqual(ex(S + '#gp_source=file%3A%2F%2F%2Fc%3A%2Fx'), null);
+  assert.strictEqual(ex(S + '#gp_source=https%3A%2F%2Fa%20b.example%2F'), null);
+  assert.strictEqual(ex(S + '?gp_source=' + enc), null);                     // query, not fragment
+  assert.strictEqual(ex(S), null);
+  assert.strictEqual(ex('chrome://extensions'), null);
+  assert.strictEqual(ex(null), null);
+  console.log('gp_source 1.11.9 tests passed');
+}

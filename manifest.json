@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Send to GridPlayer",
-  "version": "1.11.8",
+  "version": "1.11.9",
   "description": "Sends a right-clicked link or page (yt-dlp-supported sites as the page URL; others resolved to a live stream where possible), selected URL, or detected HLS/DASH/video stream to the clipboard, and optionally opens it in GridPlayer via a small local helper (optional installers for Windows, macOS and Linux). Works on any OS without the helper.",
   "action": {
     "default_title": "Send to GridPlayer",

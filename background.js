@@ -379,6 +379,53 @@ function withGpReferer(url, referer) {
   } catch (e) { return url; }
 }
 
+// Source page for a sniffed/direct stream, carried in the URL fragment as
+// #gp_source=<encoded page URL> (same &-separated style as gp_referer). The
+// helpers pass it through; if the stream is later opened in a Chrome tab,
+// the extension reads it back for "Open Source Page".
+function withGpSource(url, sourcePageUrl) {
+  if (!isHttpUrl(url) || !isCleanHttpUrl(sourcePageUrl)) return url;
+  if (stripGpSource(url).split('#')[0] === sourcePageUrl.split('#')[0]) return url;
+  try {
+    const hash = url.indexOf('#');
+    const base = hash < 0 ? url : url.slice(0, hash);
+    let frag = hash < 0 ? '' : url.slice(hash + 1);
+    frag = frag.replace(/(?:^|&)gp_source=[^&]*/g, '').replace(/^&+/, '').replace(/&+$/, '');
+    const marker = 'gp_source=' + encodeURIComponent(sourcePageUrl);
+    return base + '#' + (frag ? frag + '&' : '') + marker;
+  } catch (e) { return url; }
+}
+
+function stripGpSource(url) {
+  if (!url) return url;
+  const hash = url.indexOf('#');
+  if (hash < 0) return url;
+  const base = url.slice(0, hash);
+  let frag = url.slice(hash + 1).replace(/(?:^|&)gp_source=[^&]*/g, '').replace(/^&+/, '').replace(/&+$/, '');
+  return frag ? base + '#' + frag : base;
+}
+
+function isCleanHttpUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/i.test(url)) return false;
+  try { const u = new URL(url); return u.protocol === 'http:' || u.protocol === 'https:'; } catch (e) { return false; }
+}
+
+// Page URL a resolved target came from, for gp_source. Pure.
+function sourcePageForTarget(resolved, info, tab) {
+  info = info || {}; tab = tab || {};
+  const cands = [];
+  // A right-clicked link to a page: that link is the source page.
+  if (resolved && resolved.onLink && isHttpUrl(resolved.url) && !looksLikeStream(resolved.url)) cands.push(resolved.url);
+  // Otherwise the page the resolved URL was taken from.
+  if (resolved && isHttpUrl(resolved.url) && !looksLikeStream(resolved.url)) cands.push(resolved.url);
+  cands.push(info.pageUrl, info.frameUrl, tab.url);
+  for (const c of cands) {
+    if (isCleanHttpUrl(c)) return c;
+  }
+  return null;
+}
+
 function stripGpReferer(url) {
   if (!url) return url;
   const hash = url.indexOf('#');
@@ -1161,7 +1208,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
   const target = up.url;
   const kind = up.kind || kindOf(target, tab.id);
-  const copied = await copyToClipboard(tab.id, stripGpReferer(target));
+  const copied = await copyToClipboard(tab.id, stripGpSource(stripGpReferer(target)));
 
   // Local auto-open is optional (gridplayer: helper on Windows/macOS/Linux).
   // Never let a protocol failure block the clipboard path (already done).
@@ -1175,11 +1222,17 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const decided = chooseOpenRoute(target, {
     referer, needsReferer, onMedia: !!(resolved.onMedia || up.onMedia)
   });
+  // Sniffed/direct stream that is not the page itself: remember the page in
+  // the fragment so "Open Source Page" works if the stream is opened in Chrome.
+  let openUrl = decided.openUrl;
+  if (decided.route === 'sniffed' || decided.route === 'referer-proxy') {
+    openUrl = withGpSource(openUrl, sourcePageForTarget(resolved, info, tab));
+  }
   let opened = false;
   try {
     const platform = await chrome.runtime.getPlatformInfo();
     if (platform && (platform.os === 'win' || platform.os === 'mac' || platform.os === 'linux')) {
-      opened = await tryOpenProtocol(tab.id, decided.openUrl);
+      opened = await tryOpenProtocol(tab.id, openUrl);
     }
   } catch (e) {
     console.error('GridPlayer: platform/protocol step failed:', e);
@@ -1240,6 +1293,35 @@ function parseSourceFromM3u8(text) {
   return null;
 }
 
+// Source page from a #gp_source=<url> fragment, or null. Pure.
+// Works on a direct tab URL and on chrome-extension:// HLS player wrappers
+// whose hash/query carries the stream URL (raw or percent-encoded).
+function extractSourceFromFragment(tabUrl) {
+  if (!tabUrl || typeof tabUrl !== 'string') return null;
+  const isWrapper = /^chrome-extension:\/\//i.test(tabUrl);
+  if (!isWrapper && !/^https?:\/\//i.test(tabUrl)) return null;
+  const re = /(?:^|[#&?])gp_source=([^&#\s]*)/i;
+  let text = tabUrl;
+  for (let i = 0; i < 4; i++) {
+    const hash = text.indexOf('#');
+    // Direct URLs: only look in the fragment. Wrappers: the stream URL may sit
+    // in the wrapper's query, so scan the whole string.
+    const scope = isWrapper ? text : (hash < 0 ? '' : text.slice(hash + 1));
+    const m = re.exec(scope);
+    if (m) {
+      let v = m[1];
+      try { v = decodeURIComponent(v); } catch (e) { return null; }
+      return isCleanHttpUrl(v) ? v : null;
+    }
+    if (!isWrapper) return null;
+    let next;
+    try { next = decodeURIComponent(text); } catch (e) { return null; }
+    if (next === text) return null;
+    text = next;
+  }
+  return null;
+}
+
 async function fetchSourceUrl(m3u8Url) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 2000);
@@ -1272,7 +1354,14 @@ async function refreshSourceMenu(force) {
   } catch (e) { tab = null; }
   if (seq !== sourceRefreshSeq) return;
   if (!tab || tab.id == null) { setSourceMenuTitle(false); return; }
-  const local = extractLocalM3u8Url(tab.url || tab.pendingUrl || '');
+  const tabFull = tab.url || tab.pendingUrl || '';
+  const fragSource = extractSourceFromFragment(tabFull);
+  if (fragSource) {
+    sourceByTab.set(tab.id, { tabUrl: tab.url, sourceUrl: fragSource });
+    setSourceMenuTitle(true);
+    return;
+  }
+  const local = extractLocalM3u8Url(tabFull);
   if (!local) {
     sourceByTab.delete(tab.id);
     setSourceMenuTitle(false);
@@ -1303,6 +1392,12 @@ async function tryOpenSourcePage(tab) {
     try { t = (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0] || t; } catch (e) { /* keep t */ }
   }
   const tabUrl = (t && (t.url || t.pendingUrl)) || '';
+  const fragSource = extractSourceFromFragment(tabUrl);
+  if (fragSource) {
+    if (t && t.id != null) chrome.tabs.update(t.id, { url: fragSource });
+    else chrome.tabs.create({ url: fragSource });
+    return true;
+  }
   const local = extractLocalM3u8Url(tabUrl);
   if (!local) return false;
   let sourceUrl = null;
