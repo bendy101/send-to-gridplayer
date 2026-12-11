@@ -436,3 +436,46 @@ console.log('all route tests passed');
   assert.strictEqual(ex(null), null);
   console.log('gp_source 1.11.9 tests passed');
 }
+
+// ---------- 1.11.10: auto-redirect to source page ----------
+{
+  const a = { URL, console, decodeURIComponent, Map, Date,
+    SOURCE_MARKER: '#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=',
+    AUTO_REDIRECT_WINDOW_MS: 3000, autoRedirectRecent: new Map() };
+  vm.createContext(a);
+  vm.runInContext(['isCleanHttpUrl', 'extractSourceFromFragment', 'extractLocalM3u8Url',
+    'autoRedirectCandidate', 'autoRedirectSeen'].map(extractFn).join('\n'), a);
+  const P = 'https://page.example/videos/clip';
+  const S = 'https://cdn.example/v/clip.m3u8#gp_source=' + encodeURIComponent(P);
+  const j = (x) => JSON.stringify(x);
+  assert.strictEqual(j(a.autoRedirectCandidate(S)), j({ kind: 'fragment', sourceUrl: P }));
+  assert.strictEqual(j(a.autoRedirectCandidate('chrome-extension://abc/p.html#' + S)), j({ kind: 'fragment', sourceUrl: P }));
+  assert.strictEqual(j(a.autoRedirectCandidate('http://127.0.0.1:5000/x/y.m3u8')),
+    j({ kind: 'local', localUrl: 'http://127.0.0.1:5000/x/y.m3u8' }));
+  assert.strictEqual(a.autoRedirectCandidate('https://www.youtube.com/watch?v=abc'), null);
+  assert.strictEqual(a.autoRedirectCandidate('https://cdn.example/v/clip.m3u8'), null);
+  assert.strictEqual(a.autoRedirectCandidate(P), null);            // the source page itself
+  assert.strictEqual(a.autoRedirectCandidate('https://cdn.example/v.m3u8#gp_source=javascript%3Aalert(1)'), null);
+  assert.strictEqual(a.autoRedirectCandidate(''), null);
+  assert.strictEqual(a.autoRedirectCandidate(undefined), null);
+
+  // duplicate guard
+  assert.strictEqual(a.autoRedirectSeen(1, S, 1000), false);
+  assert.strictEqual(a.autoRedirectSeen(1, S, 1500), true);        // onCreated + onUpdated
+  assert.strictEqual(a.autoRedirectSeen(2, S, 1500), false);       // other tab
+  assert.strictEqual(a.autoRedirectSeen(1, S + '&x', 1600), false); // different URL
+  assert.strictEqual(a.autoRedirectSeen(1, S + '&x', 9000), false); // window passed
+  // setting default + options files
+  const fs2 = require('fs'), path2 = require('path');
+  assert.ok(/let autoRedirectSource = true;/.test(bg));
+  const root2 = path.resolve(__dirname, '..');
+  const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
+  assert.strictEqual(man.version, '1.11.10');
+  assert.strictEqual(man.options_ui.page, 'options.html');
+  assert.ok(!man.action.default_popup);
+  assert.ok(man.permissions.includes('storage'));
+  const oh = fs2.readFileSync(path2.join(root2, 'options.html'), 'utf8');
+  assert.ok(oh.includes('Automatically redirect extension stream links to their source page'));
+  assert.ok(!/<script(?![^>]*\ssrc=)/i.test(oh), 'no inline scripts');
+  console.log('auto-redirect 1.11.10 tests passed');
+}

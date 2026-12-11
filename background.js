@@ -1418,3 +1418,121 @@ async function tryOpenSourcePage(tab) {
 
 // Service worker (re)start.
 refreshSourceMenu();
+
+// ---------- Auto-redirect extension stream links to their source page ----------
+// Setting autoRedirectSource (default true) lives in chrome.storage.sync,
+// mirrored to storage.local as a fallback. When on, a tab that opens one of
+// our stream links (#gp_source=<page>, or a 127.0.0.1 playlist carrying
+// #EXT-X-SEND-TO-GRIDPLAYER:SOURCE=) is sent straight to the source page.
+let autoRedirectSource = true;
+let autoRedirectLoaded = null;   // Promise resolved once the stored value is read
+
+function storageArea(name) {
+  try { return chrome.storage && chrome.storage[name]; } catch (e) { return null; }
+}
+
+async function loadAutoRedirectSetting() {
+  const s = storageArea('sync');
+  if (s) {
+    try {
+      const o = await s.get('autoRedirectSource');
+      if ('autoRedirectSource' in o) return o.autoRedirectSource !== false;
+    } catch (e) { /* fall back to local */ }
+  }
+  const l = storageArea('local');
+  if (l) {
+    try {
+      const o = await l.get('autoRedirectSource');
+      if ('autoRedirectSource' in o) return o.autoRedirectSource !== false;
+    } catch (e) { /* default */ }
+  }
+  return true;
+}
+
+function ensureAutoRedirectLoaded() {
+  if (!autoRedirectLoaded) {
+    autoRedirectLoaded = loadAutoRedirectSetting().then((v) => { autoRedirectSource = v; });
+  }
+  return autoRedirectLoaded;
+}
+ensureAutoRedirectLoaded();
+
+try {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (!changes || !changes.autoRedirectSource) return;
+    if (areaName !== 'sync' && areaName !== 'local') return;
+    const c = changes.autoRedirectSource;
+    if (areaName === 'local') {
+      // Only trust the local mirror if sync has no value of its own.
+      const s = storageArea('sync');
+      if (s) {
+        s.get('autoRedirectSource').then((o) => {
+          if (!('autoRedirectSource' in o)) autoRedirectSource = c.newValue !== false;
+        }).catch(() => { autoRedirectSource = c.newValue !== false; });
+        return;
+      }
+    }
+    autoRedirectSource = c.newValue !== false;
+  });
+} catch (e) { /* storage events unavailable */ }
+
+// Pure: may this tab URL be auto-redirected at all? Returns
+// { kind: 'fragment', sourceUrl } | { kind: 'local' , localUrl } | null.
+function autoRedirectCandidate(url) {
+  if (!url || typeof url !== 'string') return null;
+  const frag = extractSourceFromFragment(url);
+  if (frag && frag !== url) return { kind: 'fragment', sourceUrl: frag };
+  const local = extractLocalM3u8Url(url);
+  if (local) return { kind: 'local', localUrl: local };
+  return null;
+}
+
+const autoRedirectRecent = new Map();   // tabId -> { url, at }
+const AUTO_REDIRECT_WINDOW_MS = 3000;
+
+// Pure-ish duplicate guard: true if this (tabId, url) was already handled
+// within the window. Records the attempt otherwise.
+function autoRedirectSeen(tabId, url, now) {
+  now = typeof now === 'number' ? now : Date.now();
+  const prev = autoRedirectRecent.get(tabId);
+  if (prev && prev.url === url && now - prev.at < AUTO_REDIRECT_WINDOW_MS) return true;
+  autoRedirectRecent.set(tabId, { url, at: now });
+  return false;
+}
+
+async function maybeAutoRedirect(tabId, url) {
+  if (tabId == null || tabId < 0 || !url) return;
+  const cand = autoRedirectCandidate(url);
+  if (!cand) return;
+  await ensureAutoRedirectLoaded();
+  if (!autoRedirectSource) return;
+  if (autoRedirectSeen(tabId, url)) return;
+  let sourceUrl = null;
+  if (cand.kind === 'fragment') {
+    sourceUrl = cand.sourceUrl;
+  } else {
+    sourceUrl = await fetchSourceUrl(cand.localUrl);
+    if (!sourceUrl || !autoRedirectSource) return;
+    // The tab may have moved on while we fetched.
+    try {
+      const t = await chrome.tabs.get(tabId);
+      const cur = t && (t.url || t.pendingUrl);
+      if (cur && cur !== url && t.pendingUrl !== url) return;
+    } catch (e) { return; }   // tab gone
+  }
+  if (!sourceUrl || sourceUrl === url) return;
+  try { await chrome.tabs.update(tabId, { url: sourceUrl }); } catch (e) { /* tab gone */ }
+}
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!tab) return;
+  maybeAutoRedirect(tab.id, tab.pendingUrl || tab.url);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo) return;
+  if (changeInfo.url) maybeAutoRedirect(tabId, changeInfo.url);
+  else if (changeInfo.status === 'loading' && tab) maybeAutoRedirect(tabId, tab.pendingUrl || tab.url);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => { autoRedirectRecent.delete(tabId); });
