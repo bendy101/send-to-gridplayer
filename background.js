@@ -7,7 +7,8 @@ try { importScripts('ytdlp-sites.js'); } catch (e) {
 }
 
 const MENU_ID = 'send-to-gridplayer';
-const SOURCE_MENU_ID = 'open-source-page';
+const MENU_TITLE_SEND = 'Open in GridPlayer';
+const MENU_TITLE_SOURCE = 'Open Source Page';
 const MAX_PER_TAB = 20;
 
 // ---------- context menu ----------
@@ -15,17 +16,12 @@ function createMenu() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_ID,
-      title: 'Open in GridPlayer',
+      title: MENU_TITLE_SEND,
       contexts: ['page', 'link', 'video', 'audio', 'selection', 'frame']
-    });
-    // Shown only on a tab that plays a loopback playlist made by our helper
-    // (see "Open source page" below).
-    chrome.contextMenus.create({
-      id: SOURCE_MENU_ID,
-      title: 'Open source page',
-      contexts: ['page', 'video', 'audio', 'frame'],
-      visible: false
     }, () => {
+      // Only ONE item, so Chrome never puts the extension into a submenu.
+      // Its title switches to "Open Source Page" on our own playlist tabs
+      // (see the end of this file).
       void chrome.runtime.lastError;
       refreshSourceMenu();
     });
@@ -1145,7 +1141,9 @@ async function upgradeToStream(resolved, tab) {
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== MENU_ID || !tab || tab.id == null) return;
+  if (info.menuItemId !== MENU_ID) return;
+  if (await tryOpenSourcePage(tab)) return;
+  if (!tab || tab.id == null) return;
   if (!loaded) await loadP;
 
   const resolved = await resolveTarget(info, tab);
@@ -1195,11 +1193,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   notify(tab.id, bits.join('. '), 'Send to GridPlayer');
 });
 
-// ---------- "Open source page" on our own loopback playlists ----------
+// ---------- "Open Source Page" on our own loopback playlists ----------
 // The helper writes `#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=<page url>` right after
 // #EXTM3U in the playlists it generates itself. When the active tab shows such
 // a playlist on 127.0.0.1 (directly, or inside an HLS-player extension page
-// that carries the URL), the right-click menu offers the source page.
+// that carries the URL), the single menu item's title becomes
+// "Open Source Page" instead of "Open in GridPlayer", and clicking it opens
+// the source page in that tab.
 const SOURCE_MARKER = '#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=';
 const sourceByTab = new Map();   // tabId -> { tabUrl, sourceUrl }
 let sourceRefreshSeq = 0;
@@ -1254,14 +1254,15 @@ async function fetchSourceUrl(m3u8Url) {
   }
 }
 
-function setSourceMenuVisible(visible) {
+function setSourceMenuTitle(isSourcePage) {
   try {
-    chrome.contextMenus.update(SOURCE_MENU_ID, { visible: !!visible }, () => { void chrome.runtime.lastError; });
+    chrome.contextMenus.update(MENU_ID, { title: isSourcePage ? MENU_TITLE_SOURCE : MENU_TITLE_SEND },
+      () => { void chrome.runtime.lastError; });
   } catch (e) { /* menu not created yet */ }
 }
 
 // Look at the active tab, fetch its playlist if it is one of ours (once per URL
-// unless `force`), and show or hide the menu item.
+// unless `force`), and set the menu item title.
 async function refreshSourceMenu(force) {
   const seq = ++sourceRefreshSeq;
   let tab;
@@ -1270,11 +1271,11 @@ async function refreshSourceMenu(force) {
     tab = list && list[0];
   } catch (e) { tab = null; }
   if (seq !== sourceRefreshSeq) return;
-  if (!tab || tab.id == null) { setSourceMenuVisible(false); return; }
+  if (!tab || tab.id == null) { setSourceMenuTitle(false); return; }
   const local = extractLocalM3u8Url(tab.url || tab.pendingUrl || '');
   if (!local) {
     sourceByTab.delete(tab.id);
-    setSourceMenuVisible(false);
+    setSourceMenuTitle(false);
     return;
   }
   let entry = sourceByTab.get(tab.id);
@@ -1284,7 +1285,7 @@ async function refreshSourceMenu(force) {
     entry = { tabUrl: tab.url, sourceUrl };
     sourceByTab.set(tab.id, entry);
   }
-  setSourceMenuVisible(!!entry.sourceUrl);
+  setSourceMenuTitle(!!entry.sourceUrl);
 }
 
 chrome.tabs.onActivated.addListener(() => { refreshSourceMenu(); });
@@ -1294,28 +1295,31 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.windows.onFocusChanged.addListener(() => { refreshSourceMenu(); });
 chrome.tabs.onRemoved.addListener((tabId) => { sourceByTab.delete(tabId); });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== SOURCE_MENU_ID) return;
+// Called by the main menu click handler. Returns true if the click was handled
+// as "Open Source Page"; false means run the normal Send to GridPlayer path.
+async function tryOpenSourcePage(tab) {
   let t = tab;
-  if (!t || t.id == null) {
+  if (!t || t.id == null || !t.url) {
     try { t = (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0] || t; } catch (e) { /* keep t */ }
   }
-  const tabUrl = (t && t.url) || '';
+  const tabUrl = (t && (t.url || t.pendingUrl)) || '';
+  const local = extractLocalM3u8Url(tabUrl);
+  if (!local) return false;
   let sourceUrl = null;
   const cached = t && t.id != null ? sourceByTab.get(t.id) : null;
   if (cached && cached.tabUrl === tabUrl && cached.sourceUrl) {
     sourceUrl = cached.sourceUrl;
   } else {
     // Service worker restarted (empty cache) or the tab changed: look again.
-    const local = extractLocalM3u8Url(tabUrl);
-    if (local) sourceUrl = await fetchSourceUrl(local);
+    sourceUrl = await fetchSourceUrl(local);
     if (t && t.id != null) sourceByTab.set(t.id, { tabUrl, sourceUrl });
   }
-  if (!sourceUrl) return;
+  if (!sourceUrl) return false;   // a local playlist we didn't make: normal send
   // Same-tab navigation; a new tab only if there is no tab to reuse.
   if (t && t.id != null) chrome.tabs.update(t.id, { url: sourceUrl });
   else chrome.tabs.create({ url: sourceUrl });
-});
+  return true;
+}
 
 // Service worker (re)start.
 refreshSourceMenu();

@@ -379,5 +379,10 @@ console.log('all route tests passed');
   assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=https://a.example/x y\n'), null);
   assert.strictEqual(ps(''), null);
   assert.strictEqual(ps(null), null);
-  console.log('Open source page 1.11.8 helper tests passed');
+    // Single context-menu item: no second item, so no Chrome submenu.
+  assert.strictEqual((bg.match(/chrome\.contextMenus\.create\(/g) || []).length, 1);
+  assert.ok(!bg.includes("'open-source-page'"));
+  assert.ok(bg.includes("const MENU_TITLE_SOURCE = 'Open Source Page';"));
+  assert.ok(bg.includes("const MENU_TITLE_SEND = 'Open in GridPlayer';"));
+  console.log('Open Source Page 1.11.8 helper tests passed');
 }
