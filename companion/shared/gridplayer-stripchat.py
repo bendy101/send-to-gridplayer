@@ -275,7 +275,12 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     State.port = srv.server_address[1]
     room = State.room or State.id or "room"
-    print("http://127.0.0.1:%d/%s/%s.m3u8" % (State.port, State.site, path_segment(room)), flush=True)
+    out = "http://127.0.0.1:%d/%s/%s.m3u8" % (State.port, State.site, path_segment(room))
+    # Carry the source page in the fragment so the extension can offer / auto-open it.
+    if State.page and re.match(r"^https?://[^\s\x00-\x1f\x7f]+$", State.page, re.I):
+        from urllib.parse import quote
+        out += "#gp_source=" + quote(State.page, safe="")
+    print(out, flush=True)
     if os.fork() != 0:
         os._exit(0)
     os.setsid()

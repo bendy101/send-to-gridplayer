@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.2.0")]
-[assembly: AssemblyFileVersion("1.9.2.0")]
+[assembly: AssemblyVersion("1.9.3.0")]
+[assembly: AssemblyFileVersion("1.9.3.0")]
 
 internal static class Program
 {
@@ -187,7 +187,7 @@ internal static class Program
                 listener.Start();
                 ScPort = ((IPEndPoint)listener.LocalEndpoint).Port;
                 ScMode = true;
-                target = "http://127.0.0.1:" + ScPort + "/" + ScLoopbackPath();
+                target = AppendGpSource("http://127.0.0.1:" + ScPort + "/" + ScLoopbackPath(), ScPageUrl);
             }
             catch
             {
@@ -205,13 +205,14 @@ internal static class Program
                 RefMode = true;
                 RefUrl = refMedia;
                 RefReferer = refReferer;
-                target = "http://127.0.0.1:" + rport + "/" + RefLoopbackPath();
+                target = AppendGpSource("http://127.0.0.1:" + rport + "/" + RefLoopbackPath(), RefSourcePage);
                 RefLog("listen " + target + " origin=" + RefUrl + " referer=" + RefReferer);
             }
             catch (Exception ex)
             {
                 listener = null;
                 RefMode = false;
+                target = AppendGpSource(target, RefSourcePage);   // proxy failed: keep the page on the direct URL
                 RefLog("listen failed: " + ex.GetType().Name + ": " + ex.Message);
             }
         }
@@ -228,7 +229,9 @@ internal static class Program
                 listener = new TcpListener(IPAddress.Loopback, 0);
                 listener.Start();
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                target = "http://127.0.0.1:" + port + "/" + SafeFileSlug(masterSlug ?? MmcdnSlug(url)) + (mux ? ".ts" : ".m3u8");
+                string cbSlug = !string.IsNullOrEmpty(masterSlug) ? masterSlug : MmcdnSlug(url);
+                target = AppendGpSource("http://127.0.0.1:" + port + "/" + SafeFileSlug(cbSlug) + (mux ? ".ts" : ".m3u8"),
+                                        ChaturbatePageUrl(cbSlug));
             }
             catch
             {
@@ -398,6 +401,23 @@ internal static class Program
     static bool RefMode;
     static string RefUrl;
     static string RefReferer;
+    static string RefSourcePage;   // #gp_source=<page> from the incoming fragment, if any
+
+    // Add #gp_source=<percent-encoded source page> to a loopback URL handed to
+    // GridPlayer, so the extension can offer / auto-open the source page when
+    // that URL is opened in a Chrome tab. Unchanged unless sourceUrl is a
+    // plain http(s) URL. An existing gp_source in the fragment is replaced.
+    static string AppendGpSource(string targetUrl, string sourceUrl)
+    {
+        if (string.IsNullOrEmpty(targetUrl) || string.IsNullOrEmpty(sourceUrl)) return targetUrl;
+        if (!Regex.IsMatch(sourceUrl, @"^https?://[^\s\x00-\x1f\x7f]+$", RegexOptions.IgnoreCase)) return targetUrl;
+        int hash = targetUrl.IndexOf('#');
+        string baseUrl = hash < 0 ? targetUrl : targetUrl.Substring(0, hash);
+        string frag = hash < 0 ? "" : targetUrl.Substring(hash + 1);
+        frag = Regex.Replace(frag, @"(?:^|&)gp_source=[^&]*", "", RegexOptions.IgnoreCase).Trim('&');
+        string marker = "gp_source=" + Uri.EscapeDataString(sourceUrl);
+        return baseUrl + "#" + (frag.Length > 0 ? frag + "&" : "") + marker;
+    }
 
     static bool RefParse(string url, out string media, out string referer)
     {
@@ -412,8 +432,15 @@ internal static class Program
         if (!m.Success) return false;
         try { referer = Uri.UnescapeDataString(m.Groups[1].Value); }
         catch { referer = m.Groups[1].Value; }
-        string newFrag = Regex.Replace(frag, @"(?:^|&)gp_referer=[^&]*", "");
-        if (newFrag.StartsWith("&")) newFrag = newFrag.Substring(1);
+        // Optional #gp_source=<page>: remember it for the loopback URL and
+        // keep it out of the upstream media URL.
+        Match sm = Regex.Match(frag, @"(?:^|&)gp_source=([^&]*)", RegexOptions.IgnoreCase);
+        if (sm.Success)
+        {
+            try { RefSourcePage = Uri.UnescapeDataString(sm.Groups[1].Value); }
+            catch { RefSourcePage = sm.Groups[1].Value; }
+        }
+        string newFrag = Regex.Replace(frag, @"(?:^|&)gp_(?:referer|source)=[^&]*", "", RegexOptions.IgnoreCase).Trim('&');
         media = string.IsNullOrEmpty(newFrag) ? baseUrl : baseUrl + "#" + newFrag;
         return !string.IsNullOrEmpty(referer) && !string.IsNullOrEmpty(media);
     }

@@ -53,6 +53,47 @@ def split_referer(url: str) -> tuple[str, str | None]:
     return media, referer or None
 
 
+GP_SRC = re.compile(r"(?:^|&)gp_source=([^&]*)", re.I)
+_BAD = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def gp_source_of(url: str) -> str | None:
+    """Decoded #gp_source=<page> from the fragment, if it is a clean http(s) URL."""
+    h = (url or "").find("#")
+    if h < 0:
+        return None
+    m = GP_SRC.search(url[h + 1:])
+    if not m:
+        return None
+    try:
+        v = unquote(m.group(1))
+    except Exception:
+        return None
+    if re.match(r"^https?://", v, re.I) and not _BAD.search(v):
+        return v
+    return None
+
+
+def strip_gp_source(media: str, raw: str = "") -> str:
+    h = media.find("#")
+    if h < 0:
+        # split_referer() consumes the "#" when the fragment starts with
+        # gp_referer=, so a following &gp_source= is left without "#".
+        m = re.search(r"&gp_source=", media, re.I)
+        if not m or "#" not in (raw or ""):
+            return media
+        media = media[:m.start()] + "#" + media[m.start() + 1:]
+        h = m.start()
+    frag = GP_SRC.sub("", media[h + 1:]).strip("&")
+    return media[:h] + ("#" + frag if frag else "")
+
+
+def append_gp_source(target: str, source: str | None) -> str:
+    if not source:
+        return target
+    return target + ("&" if "#" in target else "#") + "gp_source=" + quote(source, safe="")
+
+
 def file_name(url: str) -> str:
     try:
         name = posixpath.basename(urlparse(url).path)
@@ -161,14 +202,16 @@ def main() -> int:
     if len(sys.argv) < 2:
         return 1
     raw = sys.argv[1]
+    source = gp_source_of(raw)
     media, referer = split_referer(raw)
+    media = strip_gp_source(media, raw)
     if not media.startswith("http"):
         return 1
     State.url = media
     State.referer = referer
     path = loopback_path(media)
     if os.environ.get("GRIDPLAYER_DRY_RUN") == "1" or "--dry-run" in sys.argv:
-        print("http://127.0.0.1:0/%s" % path)
+        print(append_gp_source("http://127.0.0.1:0/%s" % path, source))
         print("media=" + media)
         if referer:
             print("referer=" + referer)
@@ -178,7 +221,7 @@ def main() -> int:
         return 1
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     State.port = httpd.server_address[1]
-    out = "http://127.0.0.1:%d/%s" % (State.port, path)
+    out = append_gp_source("http://127.0.0.1:%d/%s" % (State.port, path), source)
     print(out, flush=True)
     if hasattr(os, "fork"):
         if os.fork() != 0:
