@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.1.0")]
-[assembly: AssemblyFileVersion("1.9.1.0")]
+[assembly: AssemblyVersion("1.9.2.0")]
+[assembly: AssemblyFileVersion("1.9.2.0")]
 
 internal static class Program
 {
@@ -763,10 +763,47 @@ internal static class Program
         return "#EXT-X-STREAM-INF:BANDWIDTH=5000000,NAME=\"source\"";
     }
 
+    // Custom HLS comment line (ignored by players) that lets the Chrome
+    // extension offer "Open source page" on a loopback playlist tab.
+    // Only written into playlists this helper generates itself, and only for a
+    // plain http(s) URL without whitespace or control characters.
+    static string SourceMarkerLine(string pageUrl)
+    {
+        if (string.IsNullOrEmpty(pageUrl)) return "";
+        if (!Regex.IsMatch(pageUrl, @"^https?://[^\s\x00-\x1f\x7f]+$", RegexOptions.IgnoreCase)) return "";
+        return "#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=" + pageUrl + "\n";
+    }
+
+    // Insert the marker right after the first #EXTM3U line.
+    static string InsertSourceMarker(string playlist, string pageUrl)
+    {
+        string line = SourceMarkerLine(pageUrl);
+        if (line.Length == 0 || string.IsNullOrEmpty(playlist)) return playlist;
+        if (playlist.IndexOf("#EXT-X-SEND-TO-GRIDPLAYER:", StringComparison.Ordinal) >= 0) return playlist;
+        int i = playlist.IndexOf("#EXTM3U", StringComparison.Ordinal);
+        if (i != 0) return playlist;
+        int nl = playlist.IndexOf('\n');
+        if (nl < 0) return playlist;
+        return playlist.Substring(0, nl + 1) + line + playlist.Substring(nl + 1);
+    }
+
+    // Room page for a Chaturbate slug, or null if the slug isn't a plain room name.
+    static string ChaturbatePageUrl(string slug)
+    {
+        if (string.IsNullOrEmpty(slug) || !Regex.IsMatch(slug, @"^[A-Za-z0-9_]{2,40}$")) return null;
+        foreach (string bad in ReservedSlugs)
+        {
+            if (string.Equals(slug, bad, StringComparison.OrdinalIgnoreCase)) return null;
+        }
+        return "https://chaturbate.com/" + slug + "/";
+    }
+
     static string ScBuildMaster()
     {
         var sb = new StringBuilder();
-        sb.Append("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        sb.Append("#EXTM3U\n");
+        sb.Append(SourceMarkerLine(ScPageUrl));
+        sb.Append("#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n");
         if (!string.IsNullOrEmpty(ScPageUrl))
         {
             sb.Append("# source-url: ").Append(ScPageUrl).Append('\n');
@@ -1382,6 +1419,7 @@ internal static class Program
 
             if (string.IsNullOrEmpty(slug))
                 slug = MmcdnSlug(url);
+            outText = InsertSourceMarker(outText, ChaturbatePageUrl(slug));
             string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
             Directory.CreateDirectory(dir);
             string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");

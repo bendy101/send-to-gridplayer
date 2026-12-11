@@ -340,3 +340,44 @@ console.log('all route tests passed');
     'https://video-nss-a.xhcdn.com/SIG==,1/media=hls4/multi=x/025/406/500/_TPL_.h264.mp4.m3u8');
   console.log('xHamster 1.11.5 parser tests passed');
 }
+
+// ---------- 1.11.8: "Open source page" helpers ----------
+{
+  const sctx = { URL, console, decodeURIComponent, SOURCE_MARKER: undefined };
+  vm.createContext(sctx);
+  vm.runInContext(
+    "const SOURCE_MARKER = '#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=';\n" +
+    extractFn('extractLocalM3u8Url') + '\n' + extractFn('parseSourceFromM3u8'), sctx);
+  const ex = (u) => vm.runInContext('extractLocalM3u8Url', sctx)(u);
+  const ps = (t) => vm.runInContext('parseSourceFromM3u8', sctx)(t);
+
+  // direct tab URLs
+  assert.strictEqual(ex('http://127.0.0.1:54415/xhamsterlive/MaryLouOnly.m3u8'), 'http://127.0.0.1:54415/xhamsterlive/MaryLouOnly.m3u8');
+  assert.strictEqual(ex('http://127.0.0.1:1/a/b.M3U8?x=1'), 'http://127.0.0.1:1/a/b.M3U8?x=1');
+  assert.strictEqual(ex('http://127.0.0.1:1/a/b.m3u8#frag'), 'http://127.0.0.1:1/a/b.m3u8#frag');
+  assert.strictEqual(ex('http://127.0.0.1/a.m3u8'), null);                 // no port
+  assert.strictEqual(ex('https://127.0.0.1:1/a.m3u8'), null);              // https
+  assert.strictEqual(ex('http://localhost:1/a.m3u8'), null);
+  assert.strictEqual(ex('http://127.0.0.1:1/a.mp4'), null);
+  assert.strictEqual(ex('http://example.com/?u=http://127.0.0.1:1/a.m3u8'), null);
+  assert.strictEqual(ex('chrome://extensions'), null);
+  assert.strictEqual(ex(''), null);
+  assert.strictEqual(ex(undefined), null);
+  // HLS-player extension wrappers
+  assert.strictEqual(ex('chrome-extension://abcdef/player.html#http://127.0.0.1:5000/stripchat/x.m3u8'), 'http://127.0.0.1:5000/stripchat/x.m3u8');
+  assert.strictEqual(ex('chrome-extension://abcdef/player.html?src=' + encodeURIComponent('http://127.0.0.1:5000/stripchat/x.m3u8')), 'http://127.0.0.1:5000/stripchat/x.m3u8');
+  assert.strictEqual(ex('chrome-extension://abcdef/p.html#' + encodeURIComponent(encodeURIComponent('http://127.0.0.1:5000/s/x.m3u8'))), 'http://127.0.0.1:5000/s/x.m3u8');
+  assert.strictEqual(ex('chrome-extension://abcdef/p.html#' + encodeURIComponent('http://example.com/x.m3u8')), null);
+
+  // marker parsing
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=https://xhamsterlive.com/room\n#EXT-X-VERSION:6\n'), 'https://xhamsterlive.com/room');
+  assert.strictEqual(ps('#EXTM3U\r\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=http://a.example/b?c=1\r\n'), 'http://a.example/b?c=1');
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-VERSION:6\n'), null);
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=javascript:alert(1)\n'), null);
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=file:///c:/x\n'), null);
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=\n'), null);
+  assert.strictEqual(ps('#EXTM3U\n#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=https://a.example/x y\n'), null);
+  assert.strictEqual(ps(''), null);
+  assert.strictEqual(ps(null), null);
+  console.log('Open source page 1.11.8 helper tests passed');
+}

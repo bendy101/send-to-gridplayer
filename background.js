@@ -7,6 +7,7 @@ try { importScripts('ytdlp-sites.js'); } catch (e) {
 }
 
 const MENU_ID = 'send-to-gridplayer';
+const SOURCE_MENU_ID = 'open-source-page';
 const MAX_PER_TAB = 20;
 
 // ---------- context menu ----------
@@ -16,6 +17,17 @@ function createMenu() {
       id: MENU_ID,
       title: 'Open in GridPlayer',
       contexts: ['page', 'link', 'video', 'audio', 'selection', 'frame']
+    });
+    // Shown only on a tab that plays a loopback playlist made by our helper
+    // (see "Open source page" below).
+    chrome.contextMenus.create({
+      id: SOURCE_MENU_ID,
+      title: 'Open source page',
+      contexts: ['page', 'video', 'audio', 'frame'],
+      visible: false
+    }, () => {
+      void chrome.runtime.lastError;
+      refreshSourceMenu();
     });
   });
 }
@@ -1182,3 +1194,128 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (opened) bits.push('Opening GridPlayer…');
   notify(tab.id, bits.join('. '), 'Send to GridPlayer');
 });
+
+// ---------- "Open source page" on our own loopback playlists ----------
+// The helper writes `#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=<page url>` right after
+// #EXTM3U in the playlists it generates itself. When the active tab shows such
+// a playlist on 127.0.0.1 (directly, or inside an HLS-player extension page
+// that carries the URL), the right-click menu offers the source page.
+const SOURCE_MARKER = '#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=';
+const sourceByTab = new Map();   // tabId -> { tabUrl, sourceUrl }
+let sourceRefreshSeq = 0;
+
+// Local playlist URL for a tab URL, or null. Pure.
+function extractLocalM3u8Url(tabUrl) {
+  if (!tabUrl || typeof tabUrl !== 'string') return null;
+  const direct = /^http:\/\/127\.0\.0\.1:\d+\/.*\.m3u8(?:[?#].*)?$/i;
+  if (direct.test(tabUrl)) return tabUrl;
+  // HLS player extension wrapper: chrome-extension://<id>/player.html#<url>
+  // or ?src=<url>, raw or percent-encoded.
+  if (!/^chrome-extension:\/\//i.test(tabUrl)) return null;
+  const inner = /http:\/\/127\.0\.0\.1:\d+\/[^\s"'<>#&]*?\.m3u8(?:\?[^\s"'<>#&]*)?/i;
+  let text = tabUrl;
+  for (let i = 0; i < 3; i++) {
+    const m = inner.exec(text);
+    if (m) return m[0];
+    let next;
+    try { next = decodeURIComponent(text); } catch (e) { return null; }
+    if (next === text) return null;
+    text = next;
+  }
+  return null;
+}
+
+// Source page URL from a playlist's text, or null. Pure.
+function parseSourceFromM3u8(text) {
+  if (!text || typeof text !== 'string') return null;
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const l = line.trim();
+    if (l.length <= SOURCE_MARKER.length || l.slice(0, SOURCE_MARKER.length) !== SOURCE_MARKER) continue;
+    const url = l.slice(SOURCE_MARKER.length).trim();
+    if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/i.test(url)) return null;
+    try { new URL(url); } catch (e) { return null; }
+    return url;
+  }
+  return null;
+}
+
+async function fetchSourceUrl(m3u8Url) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 2000);
+  try {
+    const res = await fetch(m3u8Url, { cache: 'no-store', signal: ctl.signal });
+    if (!res.ok) return null;
+    return parseSourceFromM3u8(await res.text());
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function setSourceMenuVisible(visible) {
+  try {
+    chrome.contextMenus.update(SOURCE_MENU_ID, { visible: !!visible }, () => { void chrome.runtime.lastError; });
+  } catch (e) { /* menu not created yet */ }
+}
+
+// Look at the active tab, fetch its playlist if it is one of ours (once per URL
+// unless `force`), and show or hide the menu item.
+async function refreshSourceMenu(force) {
+  const seq = ++sourceRefreshSeq;
+  let tab;
+  try {
+    const list = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    tab = list && list[0];
+  } catch (e) { tab = null; }
+  if (seq !== sourceRefreshSeq) return;
+  if (!tab || tab.id == null) { setSourceMenuVisible(false); return; }
+  const local = extractLocalM3u8Url(tab.url || tab.pendingUrl || '');
+  if (!local) {
+    sourceByTab.delete(tab.id);
+    setSourceMenuVisible(false);
+    return;
+  }
+  let entry = sourceByTab.get(tab.id);
+  if (force || !entry || entry.tabUrl !== tab.url) {
+    const sourceUrl = await fetchSourceUrl(local);
+    if (seq !== sourceRefreshSeq) return;
+    entry = { tabUrl: tab.url, sourceUrl };
+    sourceByTab.set(tab.id, entry);
+  }
+  setSourceMenuVisible(!!entry.sourceUrl);
+}
+
+chrome.tabs.onActivated.addListener(() => { refreshSourceMenu(); });
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url || changeInfo.status === 'complete') refreshSourceMenu(changeInfo.status === 'complete');
+});
+chrome.windows.onFocusChanged.addListener(() => { refreshSourceMenu(); });
+chrome.tabs.onRemoved.addListener((tabId) => { sourceByTab.delete(tabId); });
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== SOURCE_MENU_ID) return;
+  let t = tab;
+  if (!t || t.id == null) {
+    try { t = (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0] || t; } catch (e) { /* keep t */ }
+  }
+  const tabUrl = (t && t.url) || '';
+  let sourceUrl = null;
+  const cached = t && t.id != null ? sourceByTab.get(t.id) : null;
+  if (cached && cached.tabUrl === tabUrl && cached.sourceUrl) {
+    sourceUrl = cached.sourceUrl;
+  } else {
+    // Service worker restarted (empty cache) or the tab changed: look again.
+    const local = extractLocalM3u8Url(tabUrl);
+    if (local) sourceUrl = await fetchSourceUrl(local);
+    if (t && t.id != null) sourceByTab.set(t.id, { tabUrl, sourceUrl });
+  }
+  if (!sourceUrl) return;
+  // Same-tab navigation; a new tab only if there is no tab to reuse.
+  if (t && t.id != null) chrome.tabs.update(t.id, { url: sourceUrl });
+  else chrome.tabs.create({ url: sourceUrl });
+});
+
+// Service worker (re)start.
+refreshSourceMenu();

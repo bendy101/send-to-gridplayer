@@ -133,7 +133,11 @@ def build_master():
     with State.lock:
         vs = list(State.variants)
         port = State.port
-    out = ["#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    out = ["#EXTM3U"]
+    # Custom marker so the Chrome extension can offer "Open source page" on this playlist's tab.
+    if State.page and re.match(r"^https?://[^\s\x00-\x1f\x7f]+$", State.page, re.I):
+        out.append("#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=" + State.page)
+    out += ["#EXT-X-VERSION:6", "#EXT-X-INDEPENDENT-SEGMENTS"]
     if State.page:
         out.append("# source-url: " + State.page)
         val = State.page.replace("\\", "\\\\").replace('"', '\\"')
