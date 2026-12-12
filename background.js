@@ -414,13 +414,24 @@ function isCleanHttpUrl(url) {
 // Page URL a resolved target came from, for gp_source. Pure.
 function sourcePageForTarget(resolved, info, tab) {
   info = info || {}; tab = tab || {};
-  const cands = [];
-  // A right-clicked link to a page: that link is the source page.
-  if (resolved && resolved.onLink && isHttpUrl(resolved.url) && !looksLikeStream(resolved.url)) cands.push(resolved.url);
-  // Otherwise the page the resolved URL was taken from.
-  if (resolved && isHttpUrl(resolved.url) && !looksLikeStream(resolved.url)) cands.push(resolved.url);
-  cands.push(info.pageUrl, info.frameUrl, tab.url);
-  for (const c of cands) {
+  resolved = resolved || {};
+  const usable = (u) => isCleanHttpUrl(u) && !looksLikeStream(u) &&
+    isUsablePageLink(u, info.pageUrl, info.frameUrl, tab.url);
+  // 1. The video page link directly under the mouse cursor.
+  const cursor = [];
+  if (resolved.sourcePageUrl) cursor.push(resolved.sourcePageUrl);
+  if (resolved.linkUrl) cursor.push(resolved.linkUrl);
+  if (isHttpUrl(info.linkUrl)) cursor.push(info.linkUrl);
+  if (resolved.onLink && resolved.url) cursor.push(resolved.url);
+  for (const c of cursor) {
+    if (usable(c)) return c;
+  }
+  // 2. Otherwise the page the resolved URL was taken from, if it is a page.
+  if (isCleanHttpUrl(resolved.url) && !looksLikeStream(resolved.url)) {
+    return resolved.url;
+  }
+  // 3. Otherwise the main page.
+  for (const c of [info.pageUrl, info.frameUrl, tab.url]) {
     if (isCleanHttpUrl(c)) return c;
   }
   return null;
@@ -653,17 +664,34 @@ async function resolveTarget(info, tab) {
 
   // Cheap paths: no need to sniff or fetch play.php if an earlier rule already won.
   let decided = resolveTargetFromParts(parts);
-  if (decided.url && (decided.resolvable || decided.onMedia)) return decided;
+  if (decided.url && (decided.resolvable || decided.onMedia)) return withCursorLink(decided, parts);
 
   const list = tabs.get(tab.id);
   parts.sniffedUrl = (await findMasterPlaylist(list)) || pickBest(list) || null;
   decided = resolveTargetFromParts(parts);
-  if (decided.url && !decided.siteOnly) return decided;
+  if (decided.url && !decided.siteOnly) return withCursorLink(decided, parts);
 
   try {
     parts.playerUrl = await findPlayerMediaInTab(tab.id);
   } catch (e) { parts.playerUrl = null; }
-  return resolveTargetFromParts(parts);
+  return withCursorLink(resolveTargetFromParts(parts), parts);
+}
+
+// Remember the video page link under the cursor, for #gp_source=, even when
+// the target itself ended up being a stream (thumbnail hover preview etc.).
+// Chrome's info.linkUrl counts whenever it is a usable page link. The link
+// found by content.js (ancestors / point / nearby card link) only counts
+// when the click is not on the big main player, so a main-player click
+// never picks up an unrelated link.
+function withCursorLink(decided, parts) {
+  if (!decided || typeof decided !== 'object') return decided;
+  const usable = (u) => !!u && !looksLikeStream(u) &&
+    isUsablePageLink(u, parts.pageUrl, parts.frameUrl, parts.tabUrl);
+  let link = null;
+  if (usable(parts.chromeLink)) link = parts.chromeLink;
+  else if (!parts.bigPlayer && usable(parts.csLink)) link = parts.csLink;
+  if (link) decided = Object.assign({}, decided, { linkUrl: link });
+  return decided;
 }
 
 // Injected into the page: fire the custom protocol via a hidden iframe.

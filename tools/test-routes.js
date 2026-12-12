@@ -470,7 +470,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.10');
+  assert.strictEqual(man.version, '1.11.11');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -478,4 +478,75 @@ console.log('all route tests passed');
   assert.ok(oh.includes('Automatically redirect extension stream links to their source page'));
   assert.ok(!/<script(?![^>]*\ssrc=)/i.test(oh), 'no inline scripts');
   console.log('auto-redirect 1.11.10 tests passed');
+}
+
+// ---------- 1.11.11: #gp_source= prefers the video page link under the cursor ----------
+{
+  const k = { URL, console, ensureYtdlpSites: () => {}, isYtdlpSupportedUrl,
+    decodeURIComponent, encodeURIComponent };
+  vm.createContext(k);
+  vm.runInContext(
+    ['CB_HOST', 'CB_NOT_ROOMS', 'SC_HOST', 'SC_NOT_ROOMS'].map(extractConst).join('') +
+    ['pathOf', 'typeFromUrl', 'looksLikeStream', 'isHttpUrl', 'sameDocument',
+     'chaturbateRoomFromUrl', 'stripchatRoomFromUrl', 'isChaturbateFamilyUrl', 'isStripchatFamilyUrl',
+     'isTokenUrl', 'isMmcdnHost', 'mmcdnSlug', 'isYtdlpPassThrough', 'ytdlpContextPage',
+     'isUsablePageLink', 'resolveTargetFromParts', 'withCursorLink', 'isCleanHttpUrl',
+     'stripGpSource', 'withGpSource', 'sourcePageForTarget'].map(extractFn).join('\n'), k);
+
+  const MAIN = 'https://xhamster.com/videos/main-video-xhAAAAA';
+  const THUMB = 'https://xhamster.com/videos/thumbnail-video-xhBBBBB';
+  const PREV = 'https://thumb-cdn.example/preview/clip.mp4';
+  const STREAM = 'https://cdn.example/v/main.m3u8';
+
+  // Mirror resolveTarget(): precedence + remembered cursor link.
+  function resolve(parts) {
+    const p = Object.assign({ pageUrl: MAIN, tabUrl: MAIN }, parts);
+    return { p, r: k.withCursorLink(k.resolveTargetFromParts(p), p) };
+  }
+  function gpSource(parts, info) {
+    const { p, r } = resolve(parts);
+    return k.sourcePageForTarget(r, Object.assign({ pageUrl: p.pageUrl }, info || {}), { url: p.tabUrl });
+  }
+  function sent(stream, parts, info) {
+    return k.withGpSource(stream, gpSource(parts, info));
+  }
+  const enc = encodeURIComponent;
+
+  // 1. Right-click on a thumbnail link that ends up sent as a direct stream.
+  {
+    const { r } = resolve({ chromeLink: THUMB, srcUrl: PREV });
+    assert.strictEqual(r.url, THUMB);
+    // even if the sent target is a stream (e.g. thumbnail preview src), the hash is the thumbnail page
+    const rStream = Object.assign({}, r, { url: PREV, onLink: false, onMedia: true });
+    assert.strictEqual(k.sourcePageForTarget(rStream, { pageUrl: MAIN, linkUrl: THUMB }, { url: MAIN }), THUMB);
+    assert.strictEqual(k.withGpSource(PREV, k.sourcePageForTarget(rStream, { pageUrl: MAIN, linkUrl: THUMB }, { url: MAIN })),
+      PREV + '#gp_source=' + enc(THUMB));
+  }
+  // 2. Thumbnail <video> hover preview, Chrome gives no info.linkUrl; content.js found the card link.
+  {
+    const { r } = resolve({ csLink: THUMB, mediaSrc: PREV, bigPlayer: false });
+    const rStream = Object.assign({}, r, { url: PREV, onLink: false, onMedia: true });
+    assert.strictEqual(rStream.linkUrl, THUMB);
+    assert.strictEqual(k.sourcePageForTarget(rStream, { pageUrl: MAIN }, { url: MAIN }), THUMB);
+    assert.strictEqual(sent(PREV, { csLink: THUMB, mediaSrc: PREV }, {}), PREV + '#gp_source=' + enc(THUMB));
+  }
+  // 3. Main video, no link under the cursor -> main page.
+  {
+    assert.strictEqual(gpSource({ srcUrl: STREAM, bigPlayer: true }), MAIN);
+    assert.strictEqual(sent(STREAM, { srcUrl: STREAM, bigPlayer: true }), STREAM + '#gp_source=' + enc(MAIN));
+    // main player: a nearby link found by content.js is ignored
+    assert.strictEqual(gpSource({ srcUrl: STREAM, bigPlayer: true, csLink: 'https://xhamster.com/creators/someone' }), MAIN);
+    assert.strictEqual(gpSource({ srcUrl: STREAM, bigPlayer: true, csLink: THUMB }), MAIN);
+  }
+  // 4. Link under the cursor is itself a raw stream -> ignored, main page.
+  {
+    const M8 = 'https://cdn.example/v/other.m3u8';
+    assert.strictEqual(gpSource({ chromeLink: M8, srcUrl: PREV }, { linkUrl: M8 }), MAIN);
+    assert.strictEqual(gpSource({ chromeLink: 'https://cdn.example/v/other.mp4', srcUrl: PREV }, { linkUrl: 'https://cdn.example/v/other.mp4' }), MAIN);
+  }
+  // info.linkUrl alone (resolveTarget not involved) is honoured when it is a page link.
+  assert.strictEqual(k.sourcePageForTarget({ url: PREV, onMedia: true }, { pageUrl: MAIN, linkUrl: THUMB }, { url: MAIN }), THUMB);
+  // non-http cursor link ignored
+  assert.strictEqual(k.sourcePageForTarget({ url: PREV, onMedia: true }, { pageUrl: MAIN, linkUrl: 'javascript:void(0)' }, { url: MAIN }), MAIN);
+  console.log('cursor link gp_source 1.11.11 tests passed');
 }
