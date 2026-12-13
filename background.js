@@ -405,6 +405,27 @@ function stripGpSource(url) {
   return frag ? base + '#' + frag : base;
 }
 
+// Remove every gp_* marker (gp_source, gp_referer, gp_audio, gp_diag, ...) from
+// a URL's fragment: what the user sees / copies, never the helper-only extras.
+function stripGpAll(url) {
+  if (!url) return url;
+  const hash = url.indexOf('#');
+  if (hash < 0) return url;
+  const base = url.slice(0, hash);
+  const frag = url.slice(hash + 1).replace(/(?:^|&)gp_[a-z_]+=[^&]*/gi, '').replace(/^&+/, '').replace(/&+$/, '');
+  return frag ? base + '#' + frag : base;
+}
+
+// Append key=<encoded value> to a URL's fragment (replacing an existing key).
+function withGpParam(url, key, value) {
+  if (!isHttpUrl(url) || value == null || value === '') return url;
+  const hash = url.indexOf('#');
+  const base = hash < 0 ? url : url.slice(0, hash);
+  let frag = hash < 0 ? '' : url.slice(hash + 1);
+  frag = frag.replace(new RegExp('(?:^|&)' + key + '=[^&]*', 'g'), '').replace(/^&+/, '').replace(/&+$/, '');
+  return base + '#' + (frag ? frag + '&' : '') + key + '=' + encodeURIComponent(String(value));
+}
+
 function isCleanHttpUrl(url) {
   if (!url || typeof url !== 'string') return false;
   if (!/^https?:\/\/[^\s\x00-\x1f\x7f]+$/i.test(url)) return false;
@@ -474,6 +495,12 @@ function chooseOpenRoute(target, opts) {
   }
   if (stripchatRoomFromUrl(copyUrl)) {
     return { route: 'stripchat', openUrl: copyUrl, copyUrl };
+  }
+  // 1.11.13: video chunklist + audio chunklist picked in Chrome (gp_audio=...):
+  // the helper builds a one-variant master from them on loopback.
+  if (isMmcdnHost(copyUrl) && !isTokenUrl(copyUrl) && /\.m3u8/i.test(pathOf(copyUrl)) &&
+      /[#&]gp_(?:audio|bw)=/i.test(target)) {
+    return { route: 'cbpair', openUrl: target, copyUrl: stripGpAll(target) };
   }
   if (isTokenUrl(copyUrl) && mmcdnSlug(copyUrl)) {
     return { route: 'mmcdn', openUrl: copyUrl, copyUrl };
@@ -815,8 +842,10 @@ function canonicalChaturbateRoomUrl(slug) {
 // service worker with credentials. Returns { url } | { status } | null.
 const CB_OFFLINE = new Set(['offline', 'private', 'away', 'password protected', 'hidden']);
 
-// Injected into the page. Self-contained.
+// Injected into the page. Self-contained. Returns { hit, tries }: tries is a
+// short per-endpoint record for diagnostics (never contains URLs or tokens).
 async function cbFetchStreamInPage(slug) {
+  const tries = [];
   const pick = (j) => {
     if (!j || typeof j !== 'object') return null;
     const u = j.hls_source || j.url;
@@ -825,12 +854,23 @@ async function cbFetchStreamInPage(slug) {
     if (typeof st === 'string' && st && st !== 'public') return { status: st };
     return null;
   };
+  const note = (ep, r, j, hit, err) => {
+    tries.push({
+      ep, st: r ? r.status : 0,
+      rs: j && typeof j.room_status === 'string' ? j.room_status.slice(0, 20) : '',
+      hit: hit ? (hit.url ? 'url' : 'status') : '',
+      err: err ? String(err).slice(0, 40) : ''
+    });
+  };
   try {
     const r = await fetch('/api/chatvideocontext/' + encodeURIComponent(slug) + '/', {
       credentials: 'include', headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
     });
-    if (r.ok) { const hit = pick(await r.json()); if (hit) return hit; }
-  } catch (e) { /* try ajax */ }
+    let j = null, hit = null, perr = '';
+    if (r.ok) { try { j = await r.json(); hit = pick(j); } catch (e) { perr = 'json'; } }
+    note('ctx', r, j, hit, perr);
+    if (hit) return { hit, tries };
+  } catch (e) { note('ctx', null, null, null, e && e.name || 'err'); }
   try {
     const m = /(?:^|;\s*)csrftoken=([^;]+)/.exec(document.cookie || '');
     const headers = {
@@ -843,9 +883,12 @@ async function cbFetchStreamInPage(slug) {
       method: 'POST', credentials: 'include', headers,
       body: 'room_slug=' + encodeURIComponent(slug)
     });
-    if (r.ok) { const hit = pick(await r.json()); if (hit) return hit; }
-  } catch (e) { /* fall through */ }
-  return null;
+    let j = null, hit = null, perr = '';
+    if (r.ok) { try { j = await r.json(); hit = pick(j); } catch (e) { perr = 'json'; } }
+    note('ajax' + (m ? '+csrf' : ''), r, j, hit, perr);
+    if (hit) return { hit, tries };
+  } catch (e) { note('ajax', null, null, null, e && e.name || 'err'); }
+  return { hit: null, tries };
 }
 
 function cbPickStream(j) {
@@ -859,6 +902,13 @@ function cbPickStream(j) {
 
 async function cbFetchStreamFromWorker(slug) {
   const base = 'https://chaturbate.com/';
+  const tries = [];
+  const note = (ep, r, j, hit, err) => tries.push({
+    ep, st: r ? r.status : 0,
+    rs: j && typeof j.room_status === 'string' ? j.room_status.slice(0, 20) : '',
+    hit: hit ? (hit.url ? 'url' : 'status') : '',
+    err: err ? String(err).slice(0, 40) : ''
+  });
   try {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), 6000);
@@ -867,8 +917,11 @@ async function cbFetchStreamFromWorker(slug) {
       headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
     });
     clearTimeout(t);
-    if (r.ok) { const hit = cbPickStream(await r.json()); if (hit) return hit; }
-  } catch (e) { /* try ajax */ }
+    let j = null, hit = null, perr = '';
+    if (r.ok) { try { j = await r.json(); hit = cbPickStream(j); } catch (e) { perr = 'json'; } }
+    note('ctx', r, j, hit, perr);
+    if (hit) return { hit, tries };
+  } catch (e) { note('ctx', null, null, null, e && e.name || 'err'); }
   try {
     let csrf = null;
     try {
@@ -888,12 +941,22 @@ async function cbFetchStreamFromWorker(slug) {
       body: 'room_slug=' + encodeURIComponent(slug)
     });
     clearTimeout(t);
-    if (r.ok) { const hit = cbPickStream(await r.json()); if (hit) return hit; }
-  } catch (e) { /* fall through */ }
-  return null;
+    let j = null, hit = null, perr = '';
+    if (r.ok) { try { j = await r.json(); hit = cbPickStream(j); } catch (e) { perr = 'json'; } }
+    note('ajax' + (csrf ? '+csrf' : ''), r, j, hit, perr);
+    if (hit) return { hit, tries };
+  } catch (e) { note('ajax', null, null, null, e && e.name || 'err'); }
+  return { hit: null, tries };
 }
 
-async function resolveChaturbateStream(slug, tab) {
+// "tab ctx 200 public url; tab ajax+csrf 403" (diagnostic text, no URLs).
+function cbFmtTries(where, tries) {
+  if (!Array.isArray(tries) || !tries.length) return where + ' none';
+  return tries.map((t) => [where, t.ep, t.st || 'ERR', t.rs, t.hit, t.err].filter(Boolean).join(' ')).join('; ');
+}
+
+async function resolveChaturbateStream(slug, tab, diag) {
+  diag = diag || [];
   let hit = null;
   try {
     if (tab && tab.id != null && isChaturbateFamilyUrl(tab.url || '')) {
@@ -902,17 +965,154 @@ async function resolveChaturbateStream(slug, tab) {
         func: cbFetchStreamInPage,
         args: [slug]
       });
-      hit = res && res[0] ? res[0].result : null;
+      const r = res && res[0] ? res[0].result : null;
+      hit = r ? r.hit : null;
+      diag.push(cbFmtTries('tab', r && r.tries));
+    } else {
+      diag.push('tab skipped (not a room site tab)');
     }
-  } catch (e) { hit = null; }
+  } catch (e) { hit = null; diag.push('tab inject failed ' + String(e && e.message || e).slice(0, 60)); }
   if (!hit) {
-    try { hit = await cbFetchStreamFromWorker(slug); } catch (e) { hit = null; }
+    try {
+      const r = await cbFetchStreamFromWorker(slug);
+      hit = r.hit;
+      diag.push(cbFmtTries('bg', r.tries));
+    } catch (e) { hit = null; diag.push('bg failed ' + String(e && e.message || e).slice(0, 60)); }
   }
   if (hit && hit.status && !CB_OFFLINE.has(String(hit.status).toLowerCase())) {
     // Unknown status (e.g. age gate text): let the room URL path handle it.
+    diag.push('status ' + String(hit.status).slice(0, 20) + ' -> room url');
     return null;
   }
   return hit || null;
+}
+
+// ---- 1.11.13: fetch the (single-use) token master INSIDE Chrome ----
+// Injected into the room tab. Self-contained. Returns { st, text?, err? }; a
+// non-OK body is cut to 120 chars for the diagnostic.
+async function cbFetchMasterInPage(masterUrl) {
+  try {
+    const r = await fetch(masterUrl, { credentials: 'include', headers: { 'Accept': '*/*' } });
+    const text = await r.text();
+    return { st: r.status, text: r.ok ? text : text.slice(0, 120) };
+  } catch (e) {
+    return { st: 0, err: String(e && e.name || 'err').slice(0, 40) };
+  }
+}
+
+async function cbFetchMasterFromWorker(masterUrl) {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(masterUrl, { credentials: 'include', signal: ctl.signal });
+    clearTimeout(t);
+    const text = await r.text();
+    return { st: r.status, text: r.ok ? text : text.slice(0, 120) };
+  } catch (e) {
+    return { st: 0, err: String(e && e.name || 'err').slice(0, 40) };
+  }
+}
+
+// Parse an HLS master: best-BANDWIDTH variant + its AUDIO rendition, with
+// absolute URLs. Pure. Returns { video, audio, bandwidth, resolution, codecs,
+// frameRate } or null.
+function cbParseMaster(text, baseUrl) {
+  if (typeof text !== 'string' || !/#EXT-X-STREAM-INF/i.test(text)) return null;
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const abs = (u) => { try { return new URL(u, baseUrl).href; } catch (e) { return null; } };
+  const attr = (line, name) => {
+    const m = new RegExp('(?:^|[,:])' + name + '=("([^"]*)"|[^,]*)', 'i').exec(line);
+    return m ? (m[2] !== undefined ? m[2] : m[1]) : null;
+  };
+  let best = -1, bestBw = -1;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!/^#EXT-X-STREAM-INF/i.test(lines[i])) continue;
+    const next = lines[i + 1].trim();
+    if (!next || next[0] === '#') continue;
+    const bw = parseInt(attr(lines[i], 'BANDWIDTH'), 10) || 0;
+    if (bw > bestBw) { best = i; bestBw = bw; }
+  }
+  if (best < 0) return null;
+  const video = abs(lines[best + 1].trim());
+  if (!video || !isHttpUrl(video)) return null;
+  const out = { video, audio: null, bandwidth: bestBw > 0 ? bestBw : null,
+    resolution: attr(lines[best], 'RESOLUTION'), codecs: attr(lines[best], 'CODECS'),
+    frameRate: attr(lines[best], 'FRAME-RATE') };
+  const group = attr(lines[best], 'AUDIO');
+  if (group) {
+    let pick = null;
+    for (const l of lines) {
+      if (!/^#EXT-X-MEDIA/i.test(l) || !/TYPE=AUDIO/i.test(l)) continue;
+      if (attr(l, 'GROUP-ID') !== group) continue;
+      const uri = attr(l, 'URI');
+      if (!uri) continue;
+      if (!pick || (/DEFAULT=YES/i.test(l) && !/DEFAULT=YES/i.test(pick.line))) pick = { line: l, uri };
+    }
+    if (pick) {
+      const a = abs(pick.uri);
+      if (a && isHttpUrl(a)) out.audio = a;
+    }
+  }
+  return out;
+}
+
+// Fetch the master in the room tab (same site cookies/Origin as the web
+// player), else from the service worker; parse it. null if neither works.
+async function cbFetchMasterPair(masterUrl, tab, diag) {
+  diag = diag || [];
+  const tryOne = async (where, res) => {
+    if (!res) { diag.push('master ' + where + ' none'); return null; }
+    if (res.st >= 200 && res.st < 300 && res.text) {
+      const pair = cbParseMaster(res.text, masterUrl);
+      diag.push('master ' + where + ' ' + res.st + (pair ? ' parsed' : ' unparsed'));
+      return pair;
+    }
+    diag.push('master ' + where + ' ' + (res.st || 'ERR') + (res.err ? ' ' + res.err : '') +
+      (res.text ? ' [' + res.text.replace(/\s+/g, ' ').slice(0, 60) + ']' : ''));
+    return null;
+  };
+  let pair = null;
+  try {
+    if (tab && tab.id != null && isChaturbateFamilyUrl(tab.url || '')) {
+      const r = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, func: cbFetchMasterInPage, args: [masterUrl]
+      });
+      pair = await tryOne('tab', r && r[0] ? r[0].result : null);
+    }
+  } catch (e) { diag.push('master tab inject failed ' + String(e && e.message || e).slice(0, 60)); }
+  if (pair) return pair;
+  try { pair = await tryOne('bg', await cbFetchMasterFromWorker(masterUrl)); } catch (e) { pair = null; }
+  return pair;
+}
+
+// Fragment sent with the video chunklist; the helper builds the one-variant
+// master from it. Pure.
+function buildCbPairUrl(pair, room, diagText) {
+  let url = pair.video;
+  if (pair.audio) url = withGpParam(url, 'gp_audio', pair.audio);
+  if (isCleanHttpUrl(room)) url = withGpParam(url, 'gp_source', room);
+  if (diagText) url = withGpParam(url, 'gp_diag', diagText);
+  if (pair.bandwidth) url = withGpParam(url, 'gp_bw', pair.bandwidth);
+  if (pair.resolution && /^\d{2,5}x\d{2,5}$/.test(pair.resolution)) url = withGpParam(url, 'gp_res', pair.resolution);
+  if (pair.codecs && /^[A-Za-z0-9.,]{3,80}$/.test(pair.codecs)) url = withGpParam(url, 'gp_codecs', pair.codecs);
+  if (pair.frameRate && /^\d{1,3}(\.\d{1,3})?$/.test(pair.frameRate)) url = withGpParam(url, 'gp_fps', pair.frameRate);
+  return url;
+}
+
+// Short summary for gp_diag / cbDiag. No URLs, no tokens.
+function cbDiagText(diag, outcome) {
+  const t = (diag || []).concat(outcome ? ['=> ' + outcome] : []).join(' | ');
+  return t.length > 380 ? t.slice(0, 380) + '...' : t;
+}
+
+// Keep the last 20 entries in chrome.storage.local.cbDiag.
+async function cbDiagSave(room, text) {
+  try {
+    const cur = (await chrome.storage.local.get('cbDiag')).cbDiag;
+    const list = Array.isArray(cur) ? cur : [];
+    list.push({ t: new Date().toISOString(), room: room || '', text });
+    await chrome.storage.local.set({ cbDiag: list.slice(-20) });
+  } catch (e) { /* storage unavailable */ }
 }
 
 // Unused by default. Kept so the old token-master fetch can be restored.
@@ -944,10 +1144,14 @@ async function resolveSite(url, tab) {
   const slug = chaturbateRoomFromUrl(url);
   if (slug) {
     const room = canonicalChaturbateRoomUrl(slug);
-    const hit = await resolveChaturbateStream(slug, tab);
-    if (hit && hit.url) return { url: hit.url, cbStream: true, cbRoom: room };
-    if (hit && hit.status) return { status: hit.status };
-    return { url: room };
+    const diag = [];
+    const hit = await resolveChaturbateStream(slug, tab, diag);
+    if (hit && hit.url) {
+      const pair = await cbFetchMasterPair(hit.url, tab, diag);
+      return { url: hit.url, cbStream: true, cbRoom: room, cbPair: pair, cbDiag: diag };
+    }
+    if (hit && hit.status) { diag.push('room ' + hit.status); return { status: hit.status, cbDiag: diag, cbRoom: room }; }
+    return { url: room, cbDiag: diag, cbRoom: room };
   }
   const sc = stripchatRoomFromUrl(url);
   if (sc) return resolveStripchatRoom(sc);
@@ -1290,10 +1494,13 @@ async function upgradeToStream(resolved, tab) {
     // Chaturbate is a room page (GridPlayer/yt-dlp); Stripchat is an HLS master.
     out.kind = (chaturbateRoomFromUrl(site.url) || stripchatRoomFromUrl(site.url)) ? null : 'hls';
     if (site.cbStream) { out.cbStream = true; out.cbRoom = site.cbRoom; }
+    if (site.cbDiag) { out.cbDiag = site.cbDiag; out.cbRoom = site.cbRoom; }
+    if (site.cbPair) { out.cbPair = site.cbPair; out.url = site.cbPair.video; }
     return out;
   }
   if (site && site.status) {
     out.blocked = `Room is ${site.status}`;
+    if (site.cbDiag) { out.cbDiag = site.cbDiag; out.cbRoom = site.cbRoom; }
     return out;
   }
 
@@ -1346,12 +1553,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   const up = await upgradeToStream(resolved, tab);
   if (up.blocked) {
+    if (up.cbDiag) cbDiagSave(up.cbRoom, cbDiagText(up.cbDiag, 'blocked: ' + up.blocked));
     notify(tab.id, `${up.blocked} - nothing to play`, 'Send to GridPlayer');
     return;
   }
   const target = up.url;
   const kind = up.kind || kindOf(target, tab.id);
-  const copied = await copyToClipboard(tab.id, stripGpSource(stripGpReferer(target)));
+  const copied = await copyToClipboard(tab.id, stripGpAll(target));
 
   // Local auto-open is optional (gridplayer: helper on Windows/macOS/Linux).
   // Never let a protocol failure block the clipboard path (already done).
@@ -1362,18 +1570,37 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!needsReferer) {
     try { needsReferer = await mediaNeedsReferer(target, referer); } catch (e) { needsReferer = false; }
   }
-  const decided = chooseOpenRoute(target, {
-    referer, needsReferer, onMedia: !!(resolved.onMedia || up.onMedia)
-  });
+  let decided;
+  let cbOutcome = null;
+  if (up.cbPair) {
+    // Master fetched in Chrome: video + audio chunklists go to the helper,
+    // which builds the one-variant master on loopback.
+    cbOutcome = 'chunklist pair' + (up.cbPair.audio ? ' +audio' : ' video only');
+    const pairUrl = buildCbPairUrl(up.cbPair, up.cbRoom, cbDiagText(up.cbDiag, cbOutcome));
+    decided = chooseOpenRoute(pairUrl, {});
+  } else {
+    decided = chooseOpenRoute(target, {
+      referer, needsReferer, onMedia: !!(resolved.onMedia || up.onMedia)
+    });
+  }
   // Sniffed/direct stream that is not the page itself: remember the page in
   // the fragment so "Open Source Page" works if the stream is opened in Chrome.
   let openUrl = decided.openUrl;
   if (decided.route === 'sniffed' || decided.route === 'referer-proxy') {
     openUrl = withGpSource(openUrl, sourcePageForTarget(resolved, info, tab));
-  } else if (up.cbStream && /^https?:/i.test(openUrl)) {
+  } else if (decided.route !== 'cbpair' && up.cbStream && /^https?:/i.test(openUrl)) {
     // Fresh room stream resolved in the browser: remember the room page
     // (the thumbnail's room, not the listing page).
     openUrl = withGpSource(openUrl, up.cbRoom);
+  }
+  if (up.cbDiag) {
+    if (!cbOutcome) {
+      cbOutcome = decided.route === 'mmcdn' ? 'raw token master (master fetch in Chrome failed)'
+        : decided.route === 'chaturbate' ? 'room page (stream lookup failed)' : decided.route;
+    }
+    const text = cbDiagText(up.cbDiag, cbOutcome);
+    cbDiagSave(up.cbRoom, text);
+    if (decided.route !== 'cbpair') openUrl = withGpParam(openUrl, 'gp_diag', text);
   }
   let opened = false;
   try {

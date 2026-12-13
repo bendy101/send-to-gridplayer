@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.4.0")]
-[assembly: AssemblyFileVersion("1.9.4.0")]
+[assembly: AssemblyVersion("1.9.5.0")]
+[assembly: AssemblyFileVersion("1.9.5.0")]
 
 internal static class Program
 {
@@ -111,6 +111,11 @@ internal static class Program
         if (string.IsNullOrEmpty(url))
             return 1;
 
+        // gp_diag=<short text> from the extension (what its Chaturbate lookup
+        // did): logged to cb.log and never passed on to GridPlayer.
+        string cbDiag = TakeFragParam(ref url, "gp_diag");
+        CbLogIncoming(url, cbDiag);
+
         string target = url;
         string masterSlug = null;
         bool haveMaster = false;
@@ -124,7 +129,47 @@ internal static class Program
         // GRIDPLAYER_CB_REWRITE=0 turns this off (pass the URL through as-is).
         string cbSource;
         string cbUrl = StripGpSource(url, out cbSource);
-        if (!dryRun && IsTokenMaster(cbUrl) && MmcdnSlug(cbUrl) != null &&
+        bool cbPairIn = IsMmcdnHost(cbUrl) && !IsTokenMaster(cbUrl) &&
+            (HasFragParam(cbUrl, "gp_audio") || HasFragParam(cbUrl, "gp_bw"));
+        if (cbPairIn && !dryRun &&
+            !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "0", StringComparison.Ordinal))
+        {
+            // 1.9.5.0: the extension fetched the master inside Chrome and sent the
+            // chosen video chunklist + audio chunklist. Build the one-variant
+            // master locally: no upstream fetch at all, chaturbate.com untouched.
+            string pAudio = TakeFragParam(ref cbUrl, "gp_audio");
+            string pBw = TakeFragParam(ref cbUrl, "gp_bw");
+            string pRes = TakeFragParam(ref cbUrl, "gp_res");
+            string pCodecs = TakeFragParam(ref cbUrl, "gp_codecs");
+            string pFps = TakeFragParam(ref cbUrl, "gp_fps");
+            CbSourcePage = cbSource;
+            string pSlug = MmcdnSlug(cbUrl);
+            if (string.IsNullOrEmpty(pSlug)) pSlug = SlugFromRoomPage(cbSource);
+            if (string.IsNullOrEmpty(pSlug)) pSlug = "stream";
+            string pText = BuildPairMaster(cbUrl, pAudio, pBw, pRes, pCodecs, pFps);
+            if (pText != null)
+            {
+                string pLocal = StoreMaster(pSlug, InsertSourceMarker(pText, CbRoomPage(pSlug)));
+                if (pLocal != null)
+                {
+                    target = pLocal;
+                    masterSlug = pSlug;
+                    haveMaster = true;
+                    CbLog("pair: built one-variant master video=" + CbRedact(cbUrl) +
+                          " audio=" + (string.IsNullOrEmpty(pAudio) ? "(none)" : CbRedact(pAudio)) +
+                          " bw=" + pBw + " res=" + pRes + " codecs=" + pCodecs + " fps=" + pFps);
+                    string pv = cbUrl, pa = pAudio;
+                    ThreadPool.QueueUserWorkItem(delegate { CbProbe("video", pv); if (!string.IsNullOrEmpty(pa)) CbProbe("audio", pa); });
+                }
+            }
+            if (!haveMaster)
+            {
+                CbLog("pair: invalid input, fallback=video chunklist only");
+                url = cbUrl;
+                target = cbUrl;
+            }
+        }
+        else if (!dryRun && IsTokenMaster(cbUrl) && MmcdnSlug(cbUrl) != null &&
             !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "0", StringComparison.Ordinal))
         {
             string slug = MmcdnSlug(cbUrl);
@@ -135,11 +180,13 @@ internal static class Program
                 target = local;
                 masterSlug = slug;
                 haveMaster = true;
+                CbLog("token master: fetched once, serving cached copy on loopback");
             }
             else
             {
                 string room = SourceMarkerLine(cbSource).Length > 0 ? cbSource : ChaturbatePageUrl(slug);
                 if (!string.IsNullOrEmpty(room)) { url = room; target = room; }
+                CbLog("token master: fetch failed, fallback=room page " + CbRedact(room));
             }
         }
 
@@ -238,6 +285,7 @@ internal static class Program
                 string cbSlug = !string.IsNullOrEmpty(masterSlug) ? masterSlug : MmcdnSlug(url);
                 target = AppendGpSource("http://127.0.0.1:" + port + "/" + SafeFileSlug(cbSlug) + (mux ? ".ts" : ".m3u8"),
                                         CbRoomPage(cbSlug));
+                CbLog("serving " + target + (mux ? " (ffmpeg mux)" : ""));
             }
             catch
             {
@@ -441,6 +489,198 @@ internal static class Program
     {
         if (SourceMarkerLine(CbSourcePage).Length > 0) return CbSourcePage;
         return ChaturbatePageUrl(slug);
+    }
+
+    static bool HasFragParam(string url, string key)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        int hash = url.IndexOf('#');
+        if (hash < 0) return false;
+        return Regex.IsMatch(url.Substring(hash + 1), @"(?:^|&)" + Regex.Escape(key) + "=", RegexOptions.IgnoreCase);
+    }
+
+    // Remove key=<value> from the URL's fragment (dropping an empty '#') and
+    // return the decoded value, or null if the key is absent.
+    static string TakeFragParam(ref string url, string key)
+    {
+        if (string.IsNullOrEmpty(url)) return null;
+        int hash = url.IndexOf('#');
+        if (hash < 0) return null;
+        string baseUrl = url.Substring(0, hash);
+        string frag = url.Substring(hash + 1);
+        string pat = @"(?:^|&)" + Regex.Escape(key) + "=";
+        Match m = Regex.Match(frag, pat + "([^&]*)", RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        string v;
+        try { v = Uri.UnescapeDataString(m.Groups[1].Value); }
+        catch { v = m.Groups[1].Value; }
+        string nf = Regex.Replace(frag, pat + "[^&]*", "", RegexOptions.IgnoreCase).Trim('&');
+        url = nf.Length > 0 ? baseUrl + "#" + nf : baseUrl;
+        return v;
+    }
+
+    // Room name from https://chaturbate.com/<room>/ (any host), or null.
+    static string SlugFromRoomPage(string page)
+    {
+        if (string.IsNullOrEmpty(page)) return null;
+        Match m = Regex.Match(page, @"^https?://[^/]+/([A-Za-z0-9_]{2,40})/?(?:[?#].*)?$", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    static bool CleanMmcdnUrl(string u)
+    {
+        if (string.IsNullOrEmpty(u)) return false;
+        if (!Regex.IsMatch(u, @"^https?://[^\s\x00-\x1f\x7f""']+$", RegexOptions.IgnoreCase)) return false;
+        return IsMmcdnHost(u);
+    }
+
+    // One-variant master from the chunklists the extension picked. Returns
+    // null if anything is not what the extension would have sent.
+    static string BuildPairMaster(string video, string audio, string bw, string res, string codecs, string fps)
+    {
+        if (!CleanMmcdnUrl(video)) return null;
+        bool hasAudio = !string.IsNullOrEmpty(audio);
+        if (hasAudio && !CleanMmcdnUrl(audio)) return null;
+        long bwn;
+        if (string.IsNullOrEmpty(bw) || !long.TryParse(bw, out bwn) || bwn <= 0) bw = "5000000";
+        var sb = new StringBuilder();
+        sb.Append("#EXTM3U\n#EXT-X-VERSION:6\n");
+        if (hasAudio)
+            sb.Append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"").Append(audio).Append("\"\n");
+        sb.Append("#EXT-X-STREAM-INF:BANDWIDTH=").Append(bw);
+        if (!string.IsNullOrEmpty(res) && Regex.IsMatch(res, @"^\d{2,5}x\d{2,5}$")) sb.Append(",RESOLUTION=").Append(res);
+        if (!string.IsNullOrEmpty(fps) && Regex.IsMatch(fps, @"^\d{1,3}(\.\d{1,3})?$")) sb.Append(",FRAME-RATE=").Append(fps);
+        if (!string.IsNullOrEmpty(codecs) && Regex.IsMatch(codecs, @"^[A-Za-z0-9.,]{3,80}$")) sb.Append(",CODECS=\"").Append(codecs).Append("\"");
+        if (hasAudio) sb.Append(",AUDIO=\"audio\"");
+        sb.Append("\n").Append(video).Append("\n");
+        return sb.ToString();
+    }
+
+    // Save the master under %TEMP%\GridPlayer\<slug>.m3u8 and cache it for the loopback server.
+    static string StoreMaster(string slug, string text)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            lock (MasterLock) { LastMaster = text; LastMasterAt = DateTime.UtcNow; }
+            return path;
+        }
+        catch (Exception ex)
+        {
+            CbLog("store master failed: " + ex.GetType().Name + ": " + ex.Message);
+            return null;
+        }
+    }
+
+    // ---- cb.log: %TEMP%\GridPlayer\cb.log (next to ref-proxy.log) ----
+    static string CbRedact(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        s = Regex.Replace(s, @"((?:token|session)(?:=|%3D))([^&#\s]{0,20})[^&#\s]*", "$1$2...", RegexOptions.IgnoreCase);
+        if (s.Length > 260) s = s.Substring(0, 260) + "...";
+        return s;
+    }
+
+    static void CbLog(string msg)
+    {
+        try
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "cb.log");
+            try { if (File.Exists(file) && new FileInfo(file).Length > 512 * 1024) File.Delete(file); } catch { }
+            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + (msg ?? "") + Environment.NewLine;
+            lock (MasterLock) File.AppendAllText(file, line, new UTF8Encoding(false));
+        }
+        catch { }
+    }
+
+    // First line of cb.log for every launch that is about Chaturbate/mmcdn.
+    static void CbLogIncoming(string url, string diag)
+    {
+        try
+        {
+            string kind = null;
+            if (IsMmcdnHost(url))
+            {
+                if (IsTokenMaster(url)) kind = "token master";
+                else if (HasFragParam(url, "gp_audio") || HasFragParam(url, "gp_bw")) kind = "chunklist pair";
+                else kind = "mmcdn url";
+            }
+            else if (Regex.IsMatch(url ?? "", @"^https?://(?:[a-z0-9-]+\.)*(?:chaturbate\.(?:com|eu|global)|uncams\.com)/", RegexOptions.IgnoreCase))
+                kind = "room page";
+            if (kind == null && string.IsNullOrEmpty(diag)) return;
+            CbLog("incoming type=" + (kind ?? "other") + " url=" + CbRedact(url) +
+                  (string.IsNullOrEmpty(diag) ? "" : " ext-diag=[" + CbRedact(diag) + "]"));
+        }
+        catch { }
+    }
+
+    static string WebErrInfo(Exception ex)
+    {
+        var we = ex as WebException;
+        if (we == null) return ex.GetType().Name + ": " + ex.Message;
+        string code = we.Status.ToString();
+        string head = "";
+        var hr = we.Response as HttpWebResponse;
+        if (hr != null)
+        {
+            code = ((int)hr.StatusCode).ToString() + " " + hr.StatusDescription;
+            try
+            {
+                using (var sr = new StreamReader(hr.GetResponseStream(), Encoding.UTF8))
+                {
+                    var buf = new char[160];
+                    int n = sr.Read(buf, 0, buf.Length);
+                    if (n > 0) head = new string(buf, 0, n).Replace("\r", " ").Replace("\n", " ");
+                }
+            }
+            catch { }
+        }
+        return code + (head.Length > 0 ? " body=[" + CbRedact(head) + "]" : "");
+    }
+
+    // Log-only GET of a chunklist, once with browser headers and once with a
+    // bare player-like User-Agent, to show whether the CDN serves non-browsers.
+    static void CbProbe(string what, string url)
+    {
+        for (int pass = 0; pass < 2; pass++)
+        {
+            try
+            {
+                EnsureTls();
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                if (pass == 0)
+                {
+                    req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+                    req.Referer = "https://chaturbate.com/";
+                    req.Headers["Origin"] = "https://chaturbate.com";
+                }
+                else
+                {
+                    req.UserAgent = "VLC/3.0.20 LibVLC/3.0.20";
+                }
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    var buf = new char[48];
+                    int n = sr.Read(buf, 0, buf.Length);
+                    CbLog("probe " + what + (pass == 0 ? " browser-headers" : " player-UA") + ": " +
+                          (int)resp.StatusCode + " first=[" + (n > 0 ? new string(buf, 0, n).Replace("\n", " ") : "") + "]");
+                }
+            }
+            catch (Exception ex)
+            {
+                CbLog("probe " + what + (pass == 0 ? " browser-headers" : " player-UA") + ": " + WebErrInfo(ex));
+            }
+        }
     }
 
     // Add #gp_source=<percent-encoded source page> to a loopback URL handed to
@@ -1453,13 +1693,18 @@ internal static class Program
             using (var resp = (HttpWebResponse)req.GetResponse())
             {
                 int code = (int)resp.StatusCode;
+                CbLog("token master GET " + CbRedact(url) + " -> " + code);
                 if (code < 200 || code >= 300) return null;
                 using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     body = sr.ReadToEnd();
             }
             if (string.IsNullOrEmpty(body) ||
                 body.IndexOf("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                CbLog("token master: no #EXT-X-STREAM-INF in body, first=[" +
+                      CbRedact((body ?? "").Substring(0, Math.Min(120, (body ?? "").Length)).Replace("\n", " ")) + "]");
                 return null;
+            }
 
             var baseUri = new Uri(url);
             var sb = new StringBuilder();
@@ -1490,15 +1735,11 @@ internal static class Program
             if (string.IsNullOrEmpty(slug))
                 slug = MmcdnSlug(url);
             outText = InsertSourceMarker(outText, CbRoomPage(slug));
-            string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");
-            File.WriteAllText(path, outText, new UTF8Encoding(false));
-            lock (MasterLock) { LastMaster = outText; LastMasterAt = DateTime.UtcNow; }
-            return path;
+            return StoreMaster(slug, outText);
         }
-        catch
+        catch (Exception ex)
         {
+            CbLog("token master GET " + CbRedact(url) + " failed: " + WebErrInfo(ex));
             return null;
         }
     }

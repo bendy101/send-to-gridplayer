@@ -20,7 +20,8 @@ function extractFn(name) {
     if (bg[i] === '{') { depth++; started = true; }
     else if (bg[i] === '}') { depth--; if (started && depth === 0) { i++; break; } }
   }
-  return bg.slice(m.index, i);
+  const start = bg.slice(Math.max(0, m.index - 6), m.index) === 'async ' ? m.index - 6 : m.index;
+  return bg.slice(start, i);
 }
 function extractConst(name) {
   const re = new RegExp('const ' + name + ' = [\\s\\S]*?;\\n');
@@ -51,7 +52,7 @@ vm.runInNewContext(
   extractFn('isYtdlpPassThrough') + extractFn('ytdlpContextPage') +
   extractFn('isUsablePageLink') +
   extractFn('sameDocument') + extractFn('originReferer') +
-  extractFn('withGpReferer') + extractFn('stripGpReferer') +
+  extractFn('withGpReferer') + extractFn('stripGpReferer') + extractFn('stripGpAll') +
   extractFn('isLoopbackUrl') + extractFn('isSpecialOrYtdlpUrl') +
   extractFn('chooseOpenRoute') + extractFn('shouldProbeReferer') +
   extractFn('resolveTargetFromParts') +
@@ -470,7 +471,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.12');
+  assert.strictEqual(man.version, '1.11.13');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -584,7 +585,7 @@ console.log('all route tests passed');
   console.log('chaturbate 1.11.12 tests passed');
 }
 
-// ---------- helper 1.9.4.0: fresh Chaturbate token master is served from the helper ----------
+// ---------- helper 1.9.4.0/1.9.5.0: fresh Chaturbate token master is served from the helper ----------
 {
   // Routing: the fresh master is the 'mmcdn' route (-> helper), never the generic 'sniffed' one.
   const MASTER = 'https://edge13-waw.live.mmcdn.com/v1/edge/streams/origin.room_a.01ABCDEFGH/llhls.m3u8?token=t';
@@ -605,7 +606,7 @@ console.log('all route tests passed');
   const csPath = cands.find((p) => fs3.existsSync(p));
   assert.ok(csPath, 'GridPlayerOpen.cs not found');
   const cs = fs3.readFileSync(csPath, 'utf8');
-  assert.ok(cs.includes('AssemblyVersion("1.9.4.0")') && cs.includes('AssemblyFileVersion("1.9.4.0")'));
+  assert.ok(cs.includes('AssemblyVersion("1.9.5.0")') && cs.includes('AssemblyFileVersion("1.9.5.0")'));
   const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
   assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
   // always on (only an explicit "0" disables it) and never needs the env var
@@ -634,4 +635,165 @@ console.log('all route tests passed');
   assert.ok(!/get_edge_hls_url_ajax|chatvideocontext/.test(pyText.replace(/"""[\s\S]*?"""/, '')));
   assert.ok(pyText.includes('#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=') && pyText.includes('#gp_source='));
   console.log('helper 1.9.4.0 token-master tests passed');
+}
+
+// ---------- 1.11.13 / helper 1.9.5.0: master fetched in Chrome, chunklist pair, diagnostics ----------
+{
+  const ROOM = 'https://chaturbate.com/room_a/';
+  const MASTER = 'https://edge13-waw.live.mmcdn.com/v1/edge/streams/origin.room_a.01ABCDEFGH/llhls.m3u8?token=t';
+  const BODY = [
+    '#EXTM3U', '#EXT-X-VERSION:6',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_lo",NAME="a",DEFAULT=YES,URI="chunklist_1_audio_1_llhls.m3u8?session=S1"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud_hi",NAME="a",DEFAULT=YES,URI="chunklist_6_audio_1_llhls.m3u8?session=S1"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS="avc1.4d001e,mp4a.40.2",AUDIO="aud_lo"',
+    'chunklist_0_video_1_llhls.m3u8?session=S1',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6500000,RESOLUTION=1920x1080,FRAME-RATE=60.000,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud_hi"',
+    'chunklist_4_video_1_llhls.m3u8?session=S1', ''
+  ].join('\n');
+  const BASE = 'https://edge13-waw.live.mmcdn.com/v1/edge/streams/origin.room_a.01ABCDEFGH/';
+  const g = { encodeURIComponent, URL, Array, JSON, parseInt, RegExp, Set, Date, String, Math };
+  vm.createContext(g);
+  vm.runInContext(
+    "const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+    "function pathOf(url) { try { return new URL(url).pathname.toLowerCase(); } catch (e) { return ''; } }\n" +
+    ['cbParseMaster', 'cbFmtTries', 'cbDiagText', 'isCleanHttpUrl', 'withGpParam', 'buildCbPairUrl', 'stripGpAll'].map(extractFn).join('\n'), g);
+
+  // best variant + matching audio group (not the first/other group), absolute urls
+  const pair = g.cbParseMaster(BODY, MASTER);
+  assert.strictEqual(pair.video, BASE + 'chunklist_4_video_1_llhls.m3u8?session=S1');
+  assert.strictEqual(pair.audio, BASE + 'chunklist_6_audio_1_llhls.m3u8?session=S1');
+  assert.strictEqual(pair.bandwidth, 6500000);
+  assert.strictEqual(pair.resolution, '1920x1080');
+  assert.strictEqual(pair.frameRate, '60.000');
+  assert.strictEqual(pair.codecs, 'avc1.640028,mp4a.40.2');
+  assert.strictEqual(g.cbParseMaster('#EXTM3U\n#EXT-X-VERSION:3\n', MASTER), null);
+  assert.strictEqual(g.cbParseMaster('<html>403</html>', MASTER), null);
+  // variant without an audio group: video only
+  assert.strictEqual(g.cbParseMaster('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5\nv.m3u8?session=1\n', MASTER).audio, null);
+
+  // fragment sent to the helper
+  const diagT = g.cbDiagText(['tab ctx 200 public url', 'master tab 200 parsed'], 'chunklist pair +audio');
+  assert.strictEqual(diagT, 'tab ctx 200 public url | master tab 200 parsed | => chunklist pair +audio');
+  const u = g.buildCbPairUrl(pair, ROOM, diagT);
+  assert.ok(u.startsWith(pair.video + '#gp_audio=' + encodeURIComponent(pair.audio) + '&gp_source=' + encodeURIComponent(ROOM) + '&gp_diag='));
+  assert.ok(/gp_bw=6500000&gp_res=1920x1080&gp_codecs=avc1\.640028%2Cmp4a\.40\.2&gp_fps=60\.000$/.test(u), u);
+  // never pass tokens/urls in the diagnostic text
+  assert.ok(!/token=|session=/.test(diagT));
+  // routed to the helper's chunklist-pair path, not the generic 'sniffed' route
+  const r = chooseOpenRoute(u, { onMedia: true });
+  assert.strictEqual(r.route, 'cbpair');
+  assert.strictEqual(r.openUrl, u);
+  assert.strictEqual(r.copyUrl, pair.video);
+  assert.strictEqual(g.stripGpAll(u), pair.video);
+  // a plain chunklist (no gp_audio/gp_bw) is NOT a pair
+  assert.notStrictEqual(chooseOpenRoute(pair.video, { onMedia: true }).route, 'cbpair');
+  // token master and room page routes unchanged
+  assert.strictEqual(chooseOpenRoute(MASTER, {}).route, 'mmcdn');
+  assert.strictEqual(chooseOpenRoute(ROOM, {}).route, 'chaturbate');
+  // gp_diag appended to room page / raw master, replaceable
+  assert.strictEqual(g.withGpParam(ROOM, 'gp_diag', 'a b'), ROOM + '#gp_diag=a%20b');
+  assert.strictEqual(g.withGpParam(ROOM + '#gp_diag=old', 'gp_diag', 'new'), ROOM + '#gp_diag=new');
+  assert.strictEqual(g.stripGpAll(ROOM + '#gp_diag=a%20b'), ROOM);
+  assert.strictEqual(chooseOpenRoute(g.withGpParam(ROOM, 'gp_diag', 'x'), {}).route, 'chaturbate');
+  assert.strictEqual(g.cbFmtTries('tab', [{ ep: 'ctx', st: 403, rs: '', hit: '', err: '' }, { ep: 'ajax+csrf', st: 200, rs: 'public', hit: 'url', err: '' }]),
+    'tab ctx 403; tab ajax+csrf 200 public url');
+  assert.strictEqual(g.cbFmtTries('bg', []), 'bg none');
+
+  // injected functions are self-contained
+  for (const n of ['cbFetchStreamInPage', 'cbFetchMasterInPage']) {
+    const inj = extractFn(n);
+    assert.ok(!/\bcbPickStream\b|\bchrome\.|\bisHttpUrl\b/.test(inj), n);
+  }
+  // wiring: master fetched in the tab first, worker second; raw master on failure
+  assert.ok(bg.includes('func: cbFetchMasterInPage'));
+  assert.ok(bg.includes('cbFetchMasterFromWorker(masterUrl)'));
+  assert.ok(bg.includes('cbPair: pair, cbDiag: diag'));
+  assert.ok(bg.includes("chrome.storage.local.set({ cbDiag: list.slice(-20) })"));
+  assert.ok(bg.includes("withGpParam(openUrl, 'gp_diag', text)"));
+  assert.ok(bg.includes('copyToClipboard(tab.id, stripGpAll(target))'));
+
+  // helper + python twin
+  const fs4 = require('fs'), path4 = require('path');
+  const csPath = [path4.join(root, 'local', 'GridPlayerOpen.cs'), path4.join(root, 'companion', 'windows', 'GridPlayerOpen.cs')].find((p) => fs4.existsSync(p));
+  const cs = fs4.readFileSync(csPath, 'utf8');
+  for (const needle of ['TakeFragParam(ref url, "gp_diag")', 'static string BuildPairMaster', 'static void CbLog(', '"cb.log"',
+    'static string CbRedact', 'static void CbProbe', 'TakeFragParam(ref cbUrl, "gp_audio")', 'StoreMaster(pSlug']) {
+    assert.ok(cs.includes(needle), needle);
+  }
+  // pair path never fetches upstream or calls chaturbate.com
+  const pairBlock = cs.slice(cs.indexOf('bool cbPairIn'), cs.indexOf('else if (!dryRun && IsTokenMaster(cbUrl)'));
+  assert.ok(!/TryRewriteTokenMaster|RefreshChaturbateToken|get_edge_hls_url_ajax|WebRequest\.Create/.test(pairBlock));
+  // log sits next to ref-proxy.log
+  assert.ok(cs.includes('Path.Combine(dir, "ref-proxy.log")') && cs.includes('Path.Combine(dir, "cb.log")'));
+  const pyPath = [path4.join(root, 'local', 'gridplayer-cbmaster.py'), path4.join(root, 'companion', 'shared', 'gridplayer-cbmaster.py')].find((p) => fs4.existsSync(p));
+  const cp = require('child_process');
+  const pyTest = [
+    'import importlib.util,sys,tempfile,os',
+    'sp=importlib.util.spec_from_file_location("cb",sys.argv[1]);m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)',
+    'V="https://e.live.mmcdn.com/v1/edge/streams/origin.bob.01M9QNVM487T8598R7F1GXTSK0/chunklist_4_video_1_llhls.m3u8?session=S"',
+    'A=V.replace("video","audio")',
+    't=m.build_pair_master(V,A,"5000000","1920x1080","avc1.640028,mp4a.40.2","60")',
+    'assert "#EXT-X-MEDIA:TYPE=AUDIO" in t and "AUDIO=\\"audio\\"" in t and t.rstrip().endswith(V), t',
+    'assert m.build_pair_master("https://evil.example/x.m3u8",A,"1","","","") is None',
+    'assert m.build_pair_master(V,\'https://e.mmcdn.com/a"b\',"1","","","") is None',
+    'u,d=m.take_param("https://chaturbate.com/bob/#gp_diag=a%20b","gp_diag"); assert u=="https://chaturbate.com/bob/" and d=="a b",(u,d)',
+    'u,d=m.take_param(V+"#gp_audio=x&gp_diag=y&gp_bw=5","gp_diag"); assert u==V+"#gp_audio=x&gp_bw=5" and d=="y",u',
+    'assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in m.redact("https://e/x.m3u8?token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123")',
+    'assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in m.redact("https://e/x.m3u8#gp_audio=https%3A%2F%2Fe%2Fa.m3u8%3Fsession%3DABCDEFGHIJKLMNOPQRSTUVWXYZ0123")',
+    'print("py ok")'
+  ].join('\n');
+  const res = cp.spawnSync('python3', ['-c', pyTest, pyPath], { encoding: 'utf8' });
+  assert.strictEqual(res.status, 0, res.stderr || res.stdout);
+  console.log('chunklist pair 1.11.13 / helper 1.9.5.0 tests passed');
+
+  // ---- end to end with a mocked chrome + fetch: in-tab lookup, in-tab master fetch, pair ----
+  (async () => {
+    const calls = [];
+    const fakeFetch = async (url, opts) => {
+      calls.push(String(url));
+      const ok = (body, st) => ({ ok: (st || 200) < 300, status: st || 200, json: async () => body, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) });
+      if (/chatvideocontext/.test(url)) return ok({ room_status: 'public', hls_source: MASTER });
+      if (url === MASTER) return ok(BODY);
+      return ok('', 404);
+    };
+    const mk = (fetchImpl) => {
+      const c = { URL, Array, JSON, parseInt, RegExp, Set, Date, String, Math, Promise, AbortController, setTimeout, clearTimeout,
+        encodeURIComponent, decodeURIComponent, document: { cookie: 'csrftoken=abc' }, fetch: fetchImpl,
+        chrome: { scripting: { executeScript: async ({ func, args }) => [{ result: await func(...args) }] }, cookies: null } };
+      vm.createContext(c);
+      vm.runInContext(
+        "const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+        "const CB_HOST = /(^|\\.)(chaturbate\\.(com|eu|global)|uncams\\.com)$/i;\n" +
+        extractConst('CB_OFFLINE') + '\n' +
+        ['isChaturbateFamilyUrl', 'cbFetchStreamInPage', 'cbPickStream', 'cbFetchStreamFromWorker', 'cbFmtTries',
+         'resolveChaturbateStream', 'cbFetchMasterInPage', 'cbFetchMasterFromWorker', 'cbParseMaster', 'cbFetchMasterPair'].map(extractFn).join('\n'), c);
+      return c;
+    };
+    const c = mk(fakeFetch);
+    const diag = [];
+    const hit = await c.resolveChaturbateStream('room_a', { id: 1, url: 'https://chaturbate.com/' }, diag);
+    assert.strictEqual(hit.url, MASTER);
+    const p2 = await c.cbFetchMasterPair(hit.url, { id: 1, url: 'https://chaturbate.com/' }, diag);
+    assert.strictEqual(p2.video, BASE + 'chunklist_4_video_1_llhls.m3u8?session=S1');
+    assert.strictEqual(calls.filter((x) => x === MASTER).length, 1);   // master fetched exactly once
+    assert.deepStrictEqual(Array.from(diag), ['tab ctx 200 public url', 'master tab 200 parsed']);
+    // master 403 in the tab and in the worker: no pair, diagnostics say why
+    const c2 = mk(async (url) => /chatvideocontext/.test(url)
+      ? { ok: true, status: 200, json: async () => ({ hls_source: MASTER }), text: async () => '' }
+      : { ok: false, status: 403, text: async () => 'w3: Forbidden', json: async () => ({}) });
+    const d2 = [];
+    const p3 = await c2.cbFetchMasterPair(MASTER, { id: 1, url: 'https://chaturbate.com/' }, d2);
+    assert.strictEqual(p3, null);
+    assert.ok(/master tab 403 \[w3: Forbidden\]/.test(d2[0]) && /master bg 403/.test(d2[1]), JSON.stringify(d2));
+    // lookup fails in tab and worker (403 age gate): null + both attempts recorded
+    const c3 = mk(async () => ({ ok: false, status: 403, text: async () => 'age-gate', json: async () => ({}) }));
+    const d3 = [];
+    assert.strictEqual(await c3.resolveChaturbateStream('room_a', { id: 1, url: 'https://chaturbate.com/' }, d3), null);
+    assert.ok(/^tab ctx 403; tab ajax\+csrf 403/.test(d3[0]) && /^bg ctx 403; bg ajax 403/.test(d3[1]), JSON.stringify(d3));
+    // not on a room-site tab: worker only
+    const d4 = [];
+    await c3.resolveChaturbateStream('room_a', { id: 2, url: 'https://example.org/' }, d4);
+    assert.ok(/^tab skipped/.test(d4[0]) && /^bg ctx 403/.test(d4[1]));
+    console.log('chunklist pair end-to-end (mocked) tests passed');
+  })().catch((e) => { console.error(e); process.exit(1); });
 }

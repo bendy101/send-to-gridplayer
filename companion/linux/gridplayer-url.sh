@@ -343,11 +343,14 @@ if [ -z "$playlist" ] && command -v python3 >/dev/null 2>&1 \
   fi
 fi
 
-# Chaturbate token master (llhls.m3u8?token=..., single-use): fetch it once, cut it down and serve the
-# cached copy on loopback so GridPlayer never touches the token. Never calls chaturbate.com; if the one
-# fetch fails the helper prints the room page (from #gp_source=) and GridPlayer resolves that itself.
+# Chaturbate / mmcdn (see gridplayer-cbmaster.py): a video+audio chunklist pair picked in Chrome (#gp_audio=)
+# or a single-use token master (llhls.m3u8?token=) gets a one-variant master served from loopback, never
+# touching the token or chaturbate.com; #gp_diag= (extension diagnostics) is logged to
+# ${TMPDIR:-/tmp}/GridPlayer/cb.log and removed. If the token-master fetch fails the room page is used.
 if [ -z "$playlist" ] && [ "${GRIDPLAYER_CB_REWRITE:-1}" != 0 ] && command -v python3 >/dev/null 2>&1 \
-   && [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8\?([^#]*&)?token= ]]; then
+   && { [[ "$url" == *gp_diag=* ]] \
+        || [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8\?([^#]*&)?token= ]] \
+        || [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8.*#(.*&)?gp_(audio|bw)= ]]; }; then
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   cbpy="$here/gridplayer-cbmaster.py"
   [ -f "$cbpy" ] || cbpy="$here/../shared/gridplayer-cbmaster.py"

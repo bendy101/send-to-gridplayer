@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Loopback server for a Chaturbate / mmcdn token master playlist (Linux/macOS twin of the Windows helper's token-master mode).
+"""Loopback server for Chaturbate / mmcdn streams (Linux/macOS twin of the Windows helper).
 
-usage: gridplayer-cbmaster.py <https://edge....mmcdn.com/.../llhls.m3u8?token=...[#gp_source=<room page>]>
-
-The master's token is single-use, so GridPlayer must never fetch it. This fetches it ONCE, makes the
-URIs absolute, cuts it down to the best variant (+ its audio rendition) and serves that cached text on
-http://127.0.0.1:<port>/<room>.m3u8, printing that URL with #gp_source=<room page> appended. Never calls
-chaturbate.com. If the one fetch fails, it prints the room page URL instead (GridPlayer's own resolver
-plays that). Then it detaches and keeps serving until GridPlayer has been gone for 3 minutes (8 h at most).
-Prints nothing if the URL is not a token master.
+usage: gridplayer-cbmaster.py <url>   where <url> is one of
+  1. a video chunklist  https://edge....mmcdn.com/.../chunklist_..._llhls.m3u8?session=...
+       #gp_audio=<audio chunklist>&gp_source=<room page>&gp_diag=<text>&gp_bw=..&gp_res=..&gp_codecs=..&gp_fps=..
+     (the extension fetched the master inside Chrome and picked the variant): a one-variant master is built
+     locally, with no upstream fetch at all.
+  2. a single-use token master  .../llhls.m3u8?token=...[#gp_source=<room page>]: it is fetched ONCE, cut to the
+     best variant (+ audio) and cached.
+  3. a room page with #gp_diag=<text>: just logged and cleaned.
+The master text is served on http://127.0.0.1:<port>/<room>.m3u8, and that URL is printed with
+#gp_source=<room page> appended. Never calls chaturbate.com. If the token-master fetch fails, the room page URL
+is printed instead (GridPlayer's own resolver plays that). Then it detaches and keeps serving until GridPlayer
+has been gone for 3 minutes (8 h at most). gp_diag is logged to ${TMPDIR:-/tmp}/GridPlayer/cb.log and never
+passed on. Prints nothing if the URL is none of these.
 """
-import os, re, ssl, subprocess, sys, threading, time
+import os, re, ssl, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urljoin, urlparse
 from urllib.request import Request, urlopen
@@ -50,6 +55,83 @@ def split_source(url):
         src = None
     rest = re.sub(r"(?:^|&)gp_source=[^&]*", "", frag, flags=re.I).strip("&")
     return (base + "#" + rest if rest else base), src
+
+def log_path():
+    d = os.path.join(os.environ.get("TMPDIR", tempfile.gettempdir()), "GridPlayer")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "cb.log")
+
+def redact(s):
+    s = re.sub(r"((?:token|session)(?:=|%3D))([^&#\s]{0,20})[^&#\s]*", r"\1\2...", s or "", flags=re.I)
+    return s[:260] + "..." if len(s) > 260 else s
+
+def cb_log(msg):
+    try:
+        p = log_path()
+        if os.path.exists(p) and os.path.getsize(p) > 512 * 1024:
+            os.remove(p)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+def take_param(url, key):
+    """(url without key in its fragment, decoded value or None)."""
+    h = url.find("#")
+    if h < 0:
+        return url, None
+    base, frag = url[:h], url[h + 1:]
+    m = re.search(r"(?:^|&)" + re.escape(key) + r"=([^&]*)", frag, re.I)
+    if not m:
+        return url, None
+    try:
+        val = unquote(m.group(1))
+    except Exception:
+        val = m.group(1)
+    rest = re.sub(r"(?:^|&)" + re.escape(key) + r"=[^&]*", "", frag, flags=re.I).strip("&")
+    return (base + "#" + rest if rest else base), val
+
+def clean_mmcdn(u):
+    if not u or not re.match(r"^https?://[^\s\x00-\x1f\x7f\"']+$", u, re.I):
+        return False
+    host = (urlparse(u).hostname or "").lower()
+    return host == "mmcdn.com" or host.endswith(".mmcdn.com")
+
+def build_pair_master(video, audio, bw, res, codecs, fps):
+    if not clean_mmcdn(video) or (audio and not clean_mmcdn(audio)):
+        return None
+    if not (bw and re.match(r"^\d{1,12}$", bw) and int(bw) > 0):
+        bw = "5000000"
+    out = ["#EXTM3U", "#EXT-X-VERSION:6"]
+    if audio:
+        out.append('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="audio",DEFAULT=YES,AUTOSELECT=YES,URI="%s"' % audio)
+    inf = "#EXT-X-STREAM-INF:BANDWIDTH=" + bw
+    if res and re.match(r"^\d{2,5}x\d{2,5}$", res):
+        inf += ",RESOLUTION=" + res
+    if fps and re.match(r"^\d{1,3}(\.\d{1,3})?$", fps):
+        inf += ",FRAME-RATE=" + fps
+    if codecs and re.match(r"^[A-Za-z0-9.,]{3,80}$", codecs):
+        inf += ',CODECS="%s"' % codecs
+    if audio:
+        inf += ',AUDIO="audio"'
+    out += [inf, video]
+    return "\n".join(out) + "\n"
+
+def probe(what, url):
+    """Log-only GET of a chunklist: browser-like headers, then a bare player UA."""
+    for label, hdrs in (("browser-headers", {"User-Agent": UA, "Referer": "https://chaturbate.com/", "Origin": "https://chaturbate.com"}),
+                        ("player-UA", {"User-Agent": "VLC/3.0.20 LibVLC/3.0.20"})):
+        try:
+            with urlopen(Request(url, headers=hdrs), timeout=8, context=ssl.create_default_context()) as r:
+                cb_log("probe %s %s: %s first=[%s]" % (what, label, r.status, r.read(48).decode("utf-8", "replace").replace("\n", " ")))
+        except Exception as e:
+            body = ""
+            try:
+                body = e.read(120).decode("utf-8", "replace").replace("\n", " ")  # HTTPError
+            except Exception:
+                pass
+            cb_log("probe %s %s: %s %s%s" % (what, label, getattr(e, "code", type(e).__name__), getattr(e, "reason", ""),
+                                             " body=[%s]" % redact(body) if body else ""))
 
 def room_page(slug, src):
     if src:
@@ -139,32 +221,17 @@ def gridplayer_running():
     except Exception:
         return True
 
-def main():
-    raw = sys.argv[1] if len(sys.argv) > 1 else ""
-    url, src = split_source(raw)
-    if not url.startswith("http") or ".m3u8" not in url.lower() or not re.search(r"[?&]token=", url, re.I):
-        return 1
-    slug = mmcdn_slug(url)
-    if not slug:
-        return 1
-    page = room_page(slug, src)
-    try:
-        body = http_get(url)
-        if "#EXT-X-STREAM-INF" not in body.upper():
-            raise ValueError("no variants")
-        text = with_marker(best_variant(absolutize(url, body)), page)
-    except Exception:
-        # The single fetch failed (e.g. 403): give GridPlayer the room page instead.
-        if page:
-            print(page, flush=True)
-        return 0
+def serve(text, slug, page):
     State.master = text
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     port = srv.server_address[1]
-    out = "http://127.0.0.1:%d/%s.m3u8" % (port, quote(slug, safe=""))
+    out = "http://127.0.0.1:%d/%s.m3u8" % (port, quote(slug or "stream", safe=""))
     if page:
         out += "#gp_source=" + quote(page, safe="")
     print(out, flush=True)
+    return srv
+
+def detach(srv, after=None):
     if os.fork() != 0:
         os._exit(0)
     os.setsid()
@@ -172,11 +239,81 @@ def main():
     for fd in (0, 1, 2):
         os.dup2(dn, fd)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if after:
+        threading.Thread(target=after, daemon=True).start()
     start = time.time()
     while time.time() - start < 8 * 3600:
         time.sleep(5)
         if time.time() - State.last > 180 and not gridplayer_running():
             break
+
+def main():
+    raw = sys.argv[1] if len(sys.argv) > 1 else ""
+    raw, diag = take_param(raw, "gp_diag")
+    host = (urlparse(raw.split("#")[0]).hostname or "").lower()
+    is_mmcdn = host == "mmcdn.com" or host.endswith(".mmcdn.com")
+    has_pair = bool(re.search(r"#(?:.*&)?gp_(?:audio|bw)=", raw))
+    is_token = ".m3u8" in raw.lower() and bool(re.search(r"[?&]token=", raw.split("#")[0], re.I))
+    kind = ("chunklist pair" if is_mmcdn and has_pair and not is_token else
+            "token master" if is_mmcdn and is_token else
+            "room page" if re.match(r"^https?://([a-z0-9-]+\.)*(chaturbate\.(com|eu|global)|uncams\.com)/", raw, re.I) else
+            "mmcdn url" if is_mmcdn else None)
+    if kind or diag:
+        cb_log("incoming type=%s url=%s%s" % (kind or "other", redact(raw), " ext-diag=[%s]" % redact(diag) if diag else ""))
+
+    if is_mmcdn and has_pair and not is_token:
+        url, audio = take_param(raw, "gp_audio")
+        url, bw = take_param(url, "gp_bw")
+        url, res = take_param(url, "gp_res")
+        url, codecs = take_param(url, "gp_codecs")
+        url, fps = take_param(url, "gp_fps")
+        url, src = split_source(url)
+        slug = mmcdn_slug(url)
+        if not slug and src:
+            m = re.match(r"^https?://[^/]+/([A-Za-z0-9_]{2,40})/?(?:[?#].*)?$", src)
+            slug = m.group(1) if m else None
+        page = room_page(slug, src)
+        text = build_pair_master(url, audio, bw, res, codecs, fps)
+        if not text:
+            cb_log("pair: invalid input, fallback=video chunklist only")
+            print(url, flush=True)
+            return 0
+        cb_log("pair: built one-variant master video=%s audio=%s bw=%s res=%s codecs=%s fps=%s" %
+               (redact(url), redact(audio) if audio else "(none)", bw, res, codecs, fps))
+        srv = serve(with_marker(text, page), slug, page)
+        detach(srv, lambda: (probe("video", url), audio and probe("audio", audio)))
+        return 0
+
+    url, src = split_source(raw)
+    if not (url.startswith("http") and ".m3u8" in url.lower() and re.search(r"[?&]token=", url, re.I)):
+        if diag:
+            print(raw, flush=True)   # room page etc.: only gp_diag was removed
+            return 0
+        return 1
+    slug = mmcdn_slug(url)
+    if not slug:
+        return 1
+    page = room_page(slug, src)
+    try:
+        body = http_get(url)
+        cb_log("token master GET %s -> 200" % redact(url))
+        if "#EXT-X-STREAM-INF" not in body.upper():
+            raise ValueError("no variants, first=[%s]" % redact(body[:120].replace("\n", " ")))
+        text = with_marker(best_variant(absolutize(url, body)), page)
+    except Exception as e:
+        body = ""
+        try:
+            body = e.read(120).decode("utf-8", "replace").replace("\n", " ")
+        except Exception:
+            pass
+        cb_log("token master GET %s failed: %s %s%s; fallback=room page %s" %
+               (redact(url), getattr(e, "code", type(e).__name__), getattr(e, "reason", e),
+                " body=[%s]" % redact(body) if body else "", page))
+        # The single fetch failed (e.g. 403): give GridPlayer the room page instead.
+        if page:
+            print(page, flush=True)
+        return 0
+    detach(serve(text, slug, page))
     return 0
 
 if __name__ == "__main__":

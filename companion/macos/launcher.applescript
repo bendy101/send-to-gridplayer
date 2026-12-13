@@ -88,10 +88,11 @@ on startStripchat(src)
 end startStripchat
 
 on startCbMaster(src)
-	-- Chaturbate llhls master with a single-use token: loopback copy from gridplayer-cbmaster.py, or "".
+	-- Chaturbate: chunklist pair (#gp_audio=) or single-use token master -> loopback master from gridplayer-cbmaster.py;
+	-- #gp_diag= is logged and removed; or "".
 	try
 		if (do shell script "printf %s \"${GRIDPLAYER_CB_REWRITE:-1}\"") is "0" then return ""
-		set cmd to "case " & quoted form of src & " in *mmcdn.com/*.m3u8*token=*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-cbmaster.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); $PY \"$M\" " & quoted form of src & " 2>/dev/null | head -n1"
+		set cmd to "case " & quoted form of src & " in *mmcdn.com/*.m3u8*token=*|*mmcdn.com/*.m3u8*gp_audio=*|*mmcdn.com/*.m3u8*gp_bw=*|*gp_diag=*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-cbmaster.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); $PY \"$M\" " & quoted form of src & " 2>/dev/null | head -n1"
 		return do shell script cmd
 	on error
 		return ""
