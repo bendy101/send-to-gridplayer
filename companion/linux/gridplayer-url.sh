@@ -346,16 +346,22 @@ fi
 # Chaturbate / mmcdn (see gridplayer-cbmaster.py): a video+audio chunklist pair picked in Chrome (#gp_audio=)
 # or a single-use token master (llhls.m3u8?token=) gets a one-variant master served from loopback, never
 # touching the token or chaturbate.com; #gp_diag= (extension diagnostics) is logged to
-# ${TMPDIR:-/tmp}/GridPlayer/cb.log and removed. If the token-master fetch fails the room page is used.
+# ${TMPDIR:-/tmp}/GridPlayer/cb.log and removed. On failure, or for a room page, nothing is launched
+# (the room page never plays in GridPlayer).
 if [ -z "$playlist" ] && [ "${GRIDPLAYER_CB_REWRITE:-1}" != 0 ] && command -v python3 >/dev/null 2>&1 \
    && { [[ "$url" == *gp_diag=* ]] \
         || [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8\?([^#]*&)?token= ]] \
-        || [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8.*#(.*&)?gp_(audio|bw)= ]]; }; then
+        || [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8.*#(.*&)?gp_(audio|bw)= ]] \
+        || [[ "$url" =~ ^https?://([a-z0-9-]+\.)*(chaturbate\.(com|eu|global)|uncams\.com)/[A-Za-z0-9_]{2,40}/?([?#].*)?$ ]]; }; then
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   cbpy="$here/gridplayer-cbmaster.py"
   [ -f "$cbpy" ] || cbpy="$here/../shared/gridplayer-cbmaster.py"
   if [ -f "$cbpy" ]; then
-    cb="$(python3 "$cbpy" "$url" 2>/dev/null | head -n1 || true)"
+    cbrc=0
+    cb="$(python3 "$cbpy" "$url" 2>/dev/null)"; cbrc=$?
+    cb="${cb%%$'\n'*}"
+    # exit 3: handled, but nothing may be launched (failure or a room page; see cb.log)
+    if [ "$cbrc" = 3 ]; then exit 0; fi
     case "$cb" in http://127.0.0.1:*|https://*) url="$cb" ;; esac
   fi
 fi

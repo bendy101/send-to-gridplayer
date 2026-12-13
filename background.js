@@ -987,35 +987,6 @@ async function resolveChaturbateStream(slug, tab, diag) {
   return hit || null;
 }
 
-// ---- 1.11.13: fetch the (single-use) token master INSIDE Chrome ----
-// Injected into the room tab. Self-contained. Returns { st, text?, err? }; a
-// non-OK body is cut to 120 chars for the diagnostic.
-async function cbFetchMasterInPage(masterUrl) {
-  try {
-    const r = await fetch(masterUrl, { credentials: 'include', headers: { 'Accept': '*/*' } });
-    const text = await r.text();
-    return { st: r.status, text: r.ok ? text : text.slice(0, 120) };
-  } catch (e) {
-    return { st: 0, err: String(e && e.name || 'err').slice(0, 40) };
-  }
-}
-
-async function cbFetchMasterFromWorker(masterUrl) {
-  try {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 8000);
-    const r = await fetch(masterUrl, { credentials: 'include', signal: ctl.signal });
-    clearTimeout(t);
-    const text = await r.text();
-    return { st: r.status, text: r.ok ? text : text.slice(0, 120) };
-  } catch (e) {
-    return { st: 0, err: String(e && e.name || 'err').slice(0, 40) };
-  }
-}
-
-// Parse an HLS master: best-BANDWIDTH variant + its AUDIO rendition, with
-// absolute URLs. Pure. Returns { video, audio, bandwidth, resolution, codecs,
-// frameRate } or null.
 function cbParseMaster(text, baseUrl) {
   if (typeof text !== 'string' || !/#EXT-X-STREAM-INF/i.test(text)) return null;
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
@@ -1056,33 +1027,35 @@ function cbParseMaster(text, baseUrl) {
   return out;
 }
 
-// Fetch the master in the room tab (same site cookies/Origin as the web
-// player), else from the service worker; parse it. null if neither works.
-async function cbFetchMasterPair(masterUrl, tab, diag) {
+// ---- 1.11.13: fetch the (single-use) token master INSIDE Chrome ----
+// 1.11.14: the token master is single-use, and a request made from the room
+// tab (credentials 'include', cross-origin to the CDN) reaches the server and
+// spends the token while the CORS check hides the answer (JS sees TypeError).
+// So it is fetched exactly ONCE, from the service worker (host permissions,
+// no CORS), without credentials. Never fetched from a tab, never retried.
+async function cbFetchMasterOnce(masterUrl, diag, label) {
   diag = diag || [];
-  const tryOne = async (where, res) => {
-    if (!res) { diag.push('master ' + where + ' none'); return null; }
-    if (res.st >= 200 && res.st < 300 && res.text) {
-      const pair = cbParseMaster(res.text, masterUrl);
-      diag.push('master ' + where + ' ' + res.st + (pair ? ' parsed' : ' unparsed'));
-      return pair;
-    }
-    diag.push('master ' + where + ' ' + (res.st || 'ERR') + (res.err ? ' ' + res.err : '') +
-      (res.text ? ' [' + res.text.replace(/\s+/g, ' ').slice(0, 60) + ']' : ''));
-    return null;
-  };
-  let pair = null;
+  label = label || 'master';
+  let res;
   try {
-    if (tab && tab.id != null && isChaturbateFamilyUrl(tab.url || '')) {
-      const r = await chrome.scripting.executeScript({
-        target: { tabId: tab.id }, func: cbFetchMasterInPage, args: [masterUrl]
-      });
-      pair = await tryOne('tab', r && r[0] ? r[0].result : null);
-    }
-  } catch (e) { diag.push('master tab inject failed ' + String(e && e.message || e).slice(0, 60)); }
-  if (pair) return pair;
-  try { pair = await tryOne('bg', await cbFetchMasterFromWorker(masterUrl)); } catch (e) { pair = null; }
-  return pair;
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 8000);
+    const r = await fetch(masterUrl, { credentials: 'omit', cache: 'no-store', signal: ctl.signal });
+    clearTimeout(t);
+    const text = await r.text();
+    res = { st: r.status, ok: r.ok, text };
+  } catch (e) {
+    res = { st: 0, ok: false, err: String(e && e.name || 'err').slice(0, 40) };
+  }
+  const snip = (t) => t ? ' [' + t.replace(/\s+/g, ' ').slice(0, 60) + ']' : '';
+  if (res.ok && res.text && /#EXTM3U/i.test(res.text)) {
+    const pair = cbParseMaster(res.text, masterUrl);
+    diag.push(label + ' bg ' + res.st + (pair ? ' parsed' : ' unparsed'));
+    return { pair, reason: pair ? null : 'playlist not recognised' + snip(res.text) };
+  }
+  const why = res.st ? String(res.st) + snip(res.text) : (res.err || 'ERR');
+  diag.push(label + ' bg ' + why);
+  return { pair: null, reason: res.st ? 'HTTP ' + why : why };
 }
 
 // Fragment sent with the video chunklist; the helper builds the one-variant
@@ -1147,11 +1120,31 @@ async function resolveSite(url, tab) {
     const diag = [];
     const hit = await resolveChaturbateStream(slug, tab, diag);
     if (hit && hit.url) {
-      const pair = await cbFetchMasterPair(hit.url, tab, diag);
-      return { url: hit.url, cbStream: true, cbRoom: room, cbPair: pair, cbDiag: diag };
+      let r = await cbFetchMasterOnce(hit.url, diag, 'master');
+      if (!r.pair) {
+        // This token may already be spent: get a NEW one (redo the room lookup
+        // once) and fetch that new master once. The old token is never retried.
+        diag.push('retry: new token');
+        const hit2 = await resolveChaturbateStream(slug, tab, diag);
+        if (hit2 && hit2.url && hit2.url !== hit.url) {
+          r = await cbFetchMasterOnce(hit2.url, diag, 'master2');
+        } else if (hit2 && hit2.url) {
+          diag.push('retry: same token again, not fetched');
+        } else if (hit2 && hit2.status) {
+          diag.push('retry: room ' + hit2.status);
+        } else {
+          diag.push('retry: no new stream');
+        }
+      }
+      if (r.pair) {
+        return { url: r.pair.video, cbStream: true, cbRoom: room, cbPair: r.pair, cbDiag: diag };
+      }
+      // Never hand on the (spent) raw token master or fall back to the room page.
+      return { cbFailed: r.reason || 'unknown error', cbDiag: diag, cbRoom: room };
     }
     if (hit && hit.status) { diag.push('room ' + hit.status); return { status: hit.status, cbDiag: diag, cbRoom: room }; }
-    return { url: room, cbDiag: diag, cbRoom: room };
+    // 1.11.14: the room page never plays in GridPlayer, so no room-page fallback.
+    return { cbFailed: 'could not find the stream for this room', cbDiag: diag, cbRoom: room };
   }
   const sc = stripchatRoomFromUrl(url);
   if (sc) return resolveStripchatRoom(sc);
@@ -1489,6 +1482,12 @@ async function upgradeToStream(resolved, tab) {
   if (!isHttpUrl(url) || looksLikeStream(url)) return out;
 
   const site = await resolveSite(url, tab);
+  if (site && site.cbFailed) {
+    out.blocked = `Couldn't load stream: ${site.cbFailed}`;
+    out.cbFailed = true;
+    out.cbDiag = site.cbDiag; out.cbRoom = site.cbRoom;
+    return out;
+  }
   if (site && site.url) {
     out.url = site.url;
     // Chaturbate is a room page (GridPlayer/yt-dlp); Stripchat is an HLS master.
@@ -1554,7 +1553,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const up = await upgradeToStream(resolved, tab);
   if (up.blocked) {
     if (up.cbDiag) cbDiagSave(up.cbRoom, cbDiagText(up.cbDiag, 'blocked: ' + up.blocked));
-    notify(tab.id, `${up.blocked} - nothing to play`, 'Send to GridPlayer');
+    notify(tab.id, up.cbFailed ? up.blocked : `${up.blocked} - nothing to play`, 'Send to GridPlayer');
     return;
   }
   const target = up.url;

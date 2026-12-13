@@ -50,6 +50,7 @@ on open location this_URL
 			if scUrl is "" then
 				-- Chaturbate token master: fetched once, cached copy served on loopback (or the room page if the fetch fails).
 				set cbUrl to my startCbMaster(decoded)
+				if cbUrl is "__CB_STOP__" then return
 				if cbUrl is not "" then set target to cbUrl
 			end if
 		end if
@@ -92,7 +93,7 @@ on startCbMaster(src)
 	-- #gp_diag= is logged and removed; or "".
 	try
 		if (do shell script "printf %s \"${GRIDPLAYER_CB_REWRITE:-1}\"") is "0" then return ""
-		set cmd to "case " & quoted form of src & " in *mmcdn.com/*.m3u8*token=*|*mmcdn.com/*.m3u8*gp_audio=*|*mmcdn.com/*.m3u8*gp_bw=*|*gp_diag=*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-cbmaster.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); $PY \"$M\" " & quoted form of src & " 2>/dev/null | head -n1"
+		set cmd to "case " & quoted form of src & " in *mmcdn.com/*.m3u8*token=*|*mmcdn.com/*.m3u8*gp_audio=*|*mmcdn.com/*.m3u8*gp_bw=*|*gp_diag=*|*chaturbate.com/*|*chaturbate.eu/*|*chaturbate.global/*|*uncams.com/*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-cbmaster.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); o=$($PY \"$M\" " & quoted form of src & " 2>/dev/null); rc=$?; o=${o%%$'\n'*}; if [ \"$rc\" = 3 ]; then echo __CB_STOP__; else printf '%s' \"$o\"; fi"
 		return do shell script cmd
 	on error
 		return ""

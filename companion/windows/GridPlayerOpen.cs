@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.5.0")]
-[assembly: AssemblyFileVersion("1.9.5.0")]
+[assembly: AssemblyVersion("1.9.6.0")]
+[assembly: AssemblyFileVersion("1.9.6.0")]
 
 internal static class Program
 {
@@ -116,6 +116,12 @@ internal static class Program
         string cbDiag = TakeFragParam(ref url, "gp_diag");
         CbLogIncoming(url, cbDiag);
 
+        if (!dryRun && IsChaturbateRoomUrl(url))
+        {
+            CbLog("room page received, nothing launched (room pages do not play in GridPlayer): " + CbRedact(url));
+            return 1;
+        }
+
         string target = url;
         string masterSlug = null;
         bool haveMaster = false;
@@ -164,10 +170,10 @@ internal static class Program
             }
             if (!haveMaster)
             {
-                CbLog("pair: invalid input, fallback=video chunklist only");
-                url = cbUrl;
-                target = cbUrl;
+                CbLog("pair: invalid input, nothing launched");
+                return 1;
             }
+            CbProxyOn = !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_PROXY"), "0", StringComparison.Ordinal);
         }
         else if (!dryRun && IsTokenMaster(cbUrl) && MmcdnSlug(cbUrl) != null &&
             !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "0", StringComparison.Ordinal))
@@ -184,9 +190,10 @@ internal static class Program
             }
             else
             {
-                string room = SourceMarkerLine(cbSource).Length > 0 ? cbSource : ChaturbatePageUrl(slug);
-                if (!string.IsNullOrEmpty(room)) { url = room; target = room; }
-                CbLog("token master: fetch failed, fallback=room page " + CbRedact(room));
+                // 1.9.6.0: the room page never plays in GridPlayer, so no fallback:
+                // log and exit without launching anything.
+                CbLog("token master: fetch failed, nothing launched (no room-page fallback)");
+                return 1;
             }
         }
 
@@ -285,6 +292,13 @@ internal static class Program
                 string cbSlug = !string.IsNullOrEmpty(masterSlug) ? masterSlug : MmcdnSlug(url);
                 target = AppendGpSource("http://127.0.0.1:" + port + "/" + SafeFileSlug(cbSlug) + (mux ? ".ts" : ".m3u8"),
                                         CbRoomPage(cbSlug));
+                if (CbProxyOn && !mux)
+                {
+                    CbProxyPort = port;
+                    string pm = CbProxyRewrite(LastMaster, null);
+                    lock (MasterLock) { LastMaster = pm; }
+                    CbLog("proxy: chunklists and segments are fetched through 127.0.0.1 (GRIDPLAYER_CB_PROXY=0 turns this off)");
+                }
                 CbLog("serving " + target + (mux ? " (ffmpeg mux)" : ""));
             }
             catch
@@ -404,6 +418,11 @@ internal static class Program
                     ScHandle(ns, first, isHead, isGet);
                     return;
                 }
+                if (CbProxyOn && first.IndexOf(" /cb/", StringComparison.Ordinal) >= 0)
+                {
+                    CbProxyHandle(ns, first, isHead, isGet, head.ToString());
+                    return;
+                }
                 if (MuxMode)
                 {
                     ServeMux(c, ns, slug, isHead, isGet);
@@ -489,6 +508,188 @@ internal static class Program
     {
         if (SourceMarkerLine(CbSourcePage).Length > 0) return CbSourcePage;
         return ChaturbatePageUrl(slug);
+    }
+
+    static bool CbProxyOn;
+    static int CbProxyPort;
+    static readonly object CbProxyLock = new object();
+    static readonly Dictionary<string, string> CbProxyById = new Dictionary<string, string>();
+    static readonly Dictionary<string, string> CbProxyIds = new Dictionary<string, string>();
+    static int CbProxyNext = 1;
+    static int CbProxyLogged;
+
+    // chaturbate.com/<room>/ (and the sibling hosts), or null-check only.
+    static bool IsChaturbateRoomUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        Match m = Regex.Match(url, @"^https?://(?:[a-z0-9-]+\.)*(?:chaturbate\.(?:com|eu|global)|uncams\.com)/([A-Za-z0-9_]{2,40})/?(?:[?#].*)?$", RegexOptions.IgnoreCase);
+        if (!m.Success) return false;
+        foreach (string bad in ReservedSlugs)
+            if (string.Equals(m.Groups[1].Value, bad, StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    static string CbProxyLocal(string abs)
+    {
+        string id;
+        lock (CbProxyLock)
+        {
+            if (!CbProxyIds.TryGetValue(abs, out id))
+            {
+                id = CbProxyNext.ToString();
+                CbProxyNext++;
+                CbProxyIds[abs] = id;
+                CbProxyById[id] = abs;
+            }
+        }
+        string name = "media";
+        try
+        {
+            string path = new Uri(abs).AbsolutePath;
+            int slash = path.LastIndexOf('/');
+            if (slash >= 0 && slash < path.Length - 1) name = path.Substring(slash + 1);
+        }
+        catch { }
+        name = Regex.Replace(name, @"[^A-Za-z0-9_.-]", "_");
+        return "http://127.0.0.1:" + CbProxyPort + "/cb/" + id + "/" + name;
+    }
+
+    // Rewrite every URI of an HLS playlist (master or chunklist) to a loopback
+    // URL served by this helper. `baseUrl` is the playlist's own URL (null for
+    // the already-absolute master).
+    static string CbProxyRewrite(string text, string baseUrl)
+    {
+        var sb = new StringBuilder();
+        string[] lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+        Uri baseUri = null;
+        if (!string.IsNullOrEmpty(baseUrl)) { try { baseUri = new Uri(baseUrl); } catch { } }
+        foreach (string line in lines)
+        {
+            string l = line;
+            if (l.StartsWith("#"))
+            {
+                l = Regex.Replace(l, @"URI=""([^""]+)""", delegate(Match m)
+                {
+                    string abs = baseUri != null ? MakeAbsolute(baseUri, m.Groups[1].Value) : m.Groups[1].Value;
+                    return "URI=\"" + CbProxyLocal(abs) + "\"";
+                });
+            }
+            else if (l.Trim().Length > 0)
+            {
+                string abs = baseUri != null ? MakeAbsolute(baseUri, l.Trim()) : l.Trim();
+                l = CbProxyLocal(abs);
+            }
+            sb.Append(l).Append('\n');
+        }
+        return sb.ToString();
+    }
+
+    // GET /cb/<id>/<name>: fetch the mapped mmcdn URL with the loopback
+    // client's Range header, and pass status, headers and body back. Playlists
+    // are rewritten so their URIs point back here too.
+    static void CbProxyHandle(NetworkStream ns, string first, bool isHead, bool isGet, string head)
+    {
+        string upstream = null;
+        try
+        {
+            if (!isHead && !isGet)
+            {
+                byte[] deny = Encoding.ASCII.GetBytes("HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                ns.Write(deny, 0, deny.Length);
+                return;
+            }
+            string[] parts = first.Split(' ');
+            string path = parts.Length > 1 ? parts[1] : "";
+            Match m = Regex.Match(path, @"^/cb/(\d+)/");
+            if (m.Success)
+                lock (CbProxyLock) CbProxyById.TryGetValue(m.Groups[1].Value, out upstream);
+            if (upstream == null)
+            {
+                byte[] nf = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                ns.Write(nf, 0, nf.Length);
+                return;
+            }
+            string range = RefHeader(head, "Range");
+            EnsureTls();
+            var req = (HttpWebRequest)WebRequest.Create(upstream);
+            req.Method = isHead ? "HEAD" : "GET";
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 600000;
+            req.AllowAutoRedirect = true;
+            req.AutomaticDecompression = DecompressionMethods.None;
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+            req.Referer = "https://chaturbate.com/";
+            req.Headers["Origin"] = "https://chaturbate.com";
+            req.Accept = "*/*";
+            RefApplyRange(req, range);
+            HttpWebResponse resp = null;
+            try
+            {
+                try { resp = (HttpWebResponse)req.GetResponse(); }
+                catch (WebException ex)
+                {
+                    resp = ex.Response as HttpWebResponse;
+                    if (resp == null)
+                    {
+                        CbLog("proxy " + CbRedact(upstream) + " failed: " + ex.Status + " " + ex.Message);
+                        throw;
+                    }
+                }
+                int code = (int)resp.StatusCode;
+                bool isPlaylist = upstream.IndexOf(".m3u8", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (code >= 400 || isPlaylist || CbProxyLogged < 6)
+                {
+                    CbProxyLogged++;
+                    string snip = "";
+                    CbLog("proxy " + (isHead ? "HEAD " : "GET ") + CbRedact(upstream) + " -> " + code + " " + (resp.StatusDescription ?? "") + snip);
+                }
+                if (isPlaylist && code >= 200 && code < 300 && !isHead)
+                {
+                    string text;
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) text = sr.ReadToEnd();
+                    byte[] body = Encoding.UTF8.GetBytes(CbProxyRewrite(text, resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : upstream));
+                    string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: " + body.Length +
+                                 "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+                    ns.Write(Encoding.ASCII.GetBytes(hdr), 0, hdr.Length);
+                    ns.Write(body, 0, body.Length);
+                    ns.Flush();
+                    return;
+                }
+                var oh = new StringBuilder();
+                oh.Append("HTTP/1.1 ").Append(code).Append(" ").Append(string.IsNullOrEmpty(resp.StatusDescription) ? "OK" : resp.StatusDescription).Append("\r\n");
+                if (!string.IsNullOrEmpty(resp.ContentType)) oh.Append("Content-Type: ").Append(resp.ContentType).Append("\r\n");
+                if (resp.ContentLength >= 0) oh.Append("Content-Length: ").Append(resp.ContentLength).Append("\r\n");
+                string cr = resp.Headers["Content-Range"];
+                if (!string.IsNullOrEmpty(cr)) oh.Append("Content-Range: ").Append(cr).Append("\r\n");
+                oh.Append("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+                ns.Write(Encoding.ASCII.GetBytes(oh.ToString()), 0, Encoding.ASCII.GetByteCount(oh.ToString()));
+                if (!isHead)
+                {
+                    Stream src = resp.GetResponseStream();
+                    if (src != null)
+                    {
+                        var buf = new byte[65536];
+                        int n;
+                        while ((n = src.Read(buf, 0, buf.Length)) > 0) ns.Write(buf, 0, n);
+                    }
+                }
+                ns.Flush();
+            }
+            finally
+            {
+                if (resp != null) try { resp.Close(); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (upstream == null || true) CbLog("proxy error " + ex.GetType().Name + ": " + ex.Message);
+            try
+            {
+                byte[] err = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                ns.Write(err, 0, err.Length);
+            }
+            catch { }
+        }
     }
 
     static bool HasFragParam(string url, string key)

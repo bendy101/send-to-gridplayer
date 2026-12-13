@@ -471,7 +471,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.13');
+  assert.strictEqual(man.version, '1.11.14');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -606,7 +606,7 @@ console.log('all route tests passed');
   const csPath = cands.find((p) => fs3.existsSync(p));
   assert.ok(csPath, 'GridPlayerOpen.cs not found');
   const cs = fs3.readFileSync(csPath, 'utf8');
-  assert.ok(cs.includes('AssemblyVersion("1.9.5.0")') && cs.includes('AssemblyFileVersion("1.9.5.0")'));
+  assert.ok(cs.includes('AssemblyVersion("1.9.6.0")') && cs.includes('AssemblyFileVersion("1.9.6.0")'));
   const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
   assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
   // always on (only an explicit "0" disables it) and never needs the env var
@@ -622,8 +622,9 @@ console.log('all route tests passed');
   // cached master served forever: refreshing is opt-in (GRIDPLAYER_CB_REFRESH=1)
   const cur = cs.slice(cs.indexOf('static string CurrentMaster'), cs.indexOf('static string CurrentMaster') + 1200);
   assert.ok(cur.includes('GRIDPLAYER_CB_REFRESH'));
-  // fallback to the room page on failure; loopback URL carries #gp_source
-  assert.ok(mainBlock.includes('target = room'));
+  // 1.9.6.0: no room-page fallback on failure; loopback URL carries #gp_source
+  assert.ok(!mainBlock.includes('target = room'));
+  assert.ok(cs.includes('nothing launched (no room-page fallback)'));
   assert.ok(cs.includes('CbRoomPage(cbSlug)') && cs.includes('AppendGpSource('));
   assert.ok(cs.includes('GRIDPLAYER_MUX'));
 
@@ -700,17 +701,17 @@ console.log('all route tests passed');
   assert.strictEqual(g.cbFmtTries('bg', []), 'bg none');
 
   // injected functions are self-contained
-  for (const n of ['cbFetchStreamInPage', 'cbFetchMasterInPage']) {
-    const inj = extractFn(n);
-    assert.ok(!/\bcbPickStream\b|\bchrome\.|\bisHttpUrl\b/.test(inj), n);
-  }
-  // wiring: master fetched in the tab first, worker second; raw master on failure
-  assert.ok(bg.includes('func: cbFetchMasterInPage'));
-  assert.ok(bg.includes('cbFetchMasterFromWorker(masterUrl)'));
-  assert.ok(bg.includes('cbPair: pair, cbDiag: diag'));
-  assert.ok(bg.includes("chrome.storage.local.set({ cbDiag: list.slice(-20) })"));
-  assert.ok(bg.includes("withGpParam(openUrl, 'gp_diag', text)"));
-  assert.ok(bg.includes('copyToClipboard(tab.id, stripGpAll(target))'));
+  const inj = extractFn('cbFetchStreamInPage');
+  assert.ok(!/\bcbPickStream\b|\bchrome\.|\bisHttpUrl\b/.test(inj));
+  // 1.11.14: no in-tab master fetch at all; the master is fetched once from the
+  // service worker without credentials, and the spent raw master is never sent on
+  assert.ok(!bg.includes('cbFetchMasterInPage') && !bg.includes('cbFetchMasterPair') && !bg.includes('cbFetchMasterFromWorker'));
+  const once = extractFn('cbFetchMasterOnce');
+  assert.ok(once.includes("credentials: 'omit'") && once.includes("cache: 'no-store'"));
+  assert.strictEqual((once.match(/await fetch\(/g) || []).length, 1);
+  assert.ok(bg.includes("cbFetchMasterOnce(hit.url, diag, 'master')") && bg.includes("cbFetchMasterOnce(hit2.url, diag, 'master2')"));
+  assert.ok(bg.includes('hit2.url !== hit.url'));
+  assert.ok(bg.includes('cbFailed: r.reason'));
 
   // helper + python twin
   const fs4 = require('fs'), path4 = require('path');
@@ -746,15 +747,22 @@ console.log('all route tests passed');
   assert.strictEqual(res.status, 0, res.stderr || res.stdout);
   console.log('chunklist pair 1.11.13 / helper 1.9.5.0 tests passed');
 
-  // ---- end to end with a mocked chrome + fetch: in-tab lookup, in-tab master fetch, pair ----
+  // ---- end to end with a mocked chrome + fetch (1.11.14) ----
   (async () => {
-    const calls = [];
-    const fakeFetch = async (url, opts) => {
-      calls.push(String(url));
-      const ok = (body, st) => ({ ok: (st || 200) < 300, status: st || 200, json: async () => body, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) });
-      if (/chatvideocontext/.test(url)) return ok({ room_status: 'public', hls_source: MASTER });
-      if (url === MASTER) return ok(BODY);
-      return ok('', 404);
+    const MASTER2 = MASTER.replace('token=t', 'token=t2');
+    const ok = (body, st) => ({ ok: (st || 200) < 300, status: st || 200, json: async () => body, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)) });
+    // servers that hand out a new token on every lookup; masterFetch decides the answer per token URL
+    const mkServer = (masterFetch, tokens) => {
+      const calls = []; const opts = [];
+      let n = 0;
+      const f = async (url, o) => {
+        url = String(url); calls.push(url); opts.push({ url, o: o || {} });
+        if (/chatvideocontext/.test(url)) { const t = tokens[Math.min(n, tokens.length - 1)]; n++; return ok({ room_status: 'public', hls_source: t }); }
+        if (/get_edge_hls_url_ajax/.test(url)) return ok({}, 404);
+        if (/llhls\.m3u8\?token=/.test(url)) return masterFetch(url);
+        return ok('', 404);
+      };
+      return { f, calls, opts, count: (u) => calls.filter((x) => x === u).length };
     };
     const mk = (fetchImpl) => {
       const c = { URL, Array, JSON, parseInt, RegExp, Set, Date, String, Math, Promise, AbortController, setTimeout, clearTimeout,
@@ -764,36 +772,105 @@ console.log('all route tests passed');
       vm.runInContext(
         "const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
         "const CB_HOST = /(^|\\.)(chaturbate\\.(com|eu|global)|uncams\\.com)$/i;\n" +
-        extractConst('CB_OFFLINE') + '\n' +
+        extractConst('CB_OFFLINE') + '\n' + extractConst('CB_NOT_ROOMS') + '\n' +
         ['isChaturbateFamilyUrl', 'cbFetchStreamInPage', 'cbPickStream', 'cbFetchStreamFromWorker', 'cbFmtTries',
-         'resolveChaturbateStream', 'cbFetchMasterInPage', 'cbFetchMasterFromWorker', 'cbParseMaster', 'cbFetchMasterPair'].map(extractFn).join('\n'), c);
+         'resolveChaturbateStream', 'cbParseMaster', 'cbFetchMasterOnce', 'chaturbateRoomFromUrl',
+         'canonicalChaturbateRoomUrl', 'resolveSite'].map(extractFn).join('\n'), c);
       return c;
     };
-    const c = mk(fakeFetch);
-    const diag = [];
-    const hit = await c.resolveChaturbateStream('room_a', { id: 1, url: 'https://chaturbate.com/' }, diag);
-    assert.strictEqual(hit.url, MASTER);
-    const p2 = await c.cbFetchMasterPair(hit.url, { id: 1, url: 'https://chaturbate.com/' }, diag);
-    assert.strictEqual(p2.video, BASE + 'chunklist_4_video_1_llhls.m3u8?session=S1');
-    assert.strictEqual(calls.filter((x) => x === MASTER).length, 1);   // master fetched exactly once
-    assert.deepStrictEqual(Array.from(diag), ['tab ctx 200 public url', 'master tab 200 parsed']);
-    // master 403 in the tab and in the worker: no pair, diagnostics say why
-    const c2 = mk(async (url) => /chatvideocontext/.test(url)
-      ? { ok: true, status: 200, json: async () => ({ hls_source: MASTER }), text: async () => '' }
-      : { ok: false, status: 403, text: async () => 'w3: Forbidden', json: async () => ({}) });
-    const d2 = [];
-    const p3 = await c2.cbFetchMasterPair(MASTER, { id: 1, url: 'https://chaturbate.com/' }, d2);
-    assert.strictEqual(p3, null);
-    assert.ok(/master tab 403 \[w3: Forbidden\]/.test(d2[0]) && /master bg 403/.test(d2[1]), JSON.stringify(d2));
-    // lookup fails in tab and worker (403 age gate): null + both attempts recorded
-    const c3 = mk(async () => ({ ok: false, status: 403, text: async () => 'age-gate', json: async () => ({}) }));
-    const d3 = [];
-    assert.strictEqual(await c3.resolveChaturbateStream('room_a', { id: 1, url: 'https://chaturbate.com/' }, d3), null);
-    assert.ok(/^tab ctx 403; tab ajax\+csrf 403/.test(d3[0]) && /^bg ctx 403; bg ajax 403/.test(d3[1]), JSON.stringify(d3));
-    // not on a room-site tab: worker only
-    const d4 = [];
-    await c3.resolveChaturbateStream('room_a', { id: 2, url: 'https://example.org/' }, d4);
-    assert.ok(/^tab skipped/.test(d4[0]) && /^bg ctx 403/.test(d4[1]));
-    console.log('chunklist pair end-to-end (mocked) tests passed');
+    const TAB = { id: 1, url: 'https://chaturbate.com/' };
+    const ROOMURL = 'https://chaturbate.com/room_a/';
+
+    // 1. success: one lookup, one master fetch, from the worker, credentials omit / no-store
+    {
+      const srv = mkServer(() => ok(BODY), [MASTER]);
+      const r = await mk(srv.f).resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbPair && r.cbPair.video === BASE + 'chunklist_4_video_1_llhls.m3u8?session=S1');
+      assert.strictEqual(r.url, r.cbPair.video);
+      assert.strictEqual(srv.count(MASTER), 1);
+      assert.strictEqual(srv.calls.filter((x) => /chatvideocontext/.test(x)).length, 1);
+      const mo = srv.opts.find((x) => x.url === MASTER).o;
+      assert.strictEqual(mo.credentials, 'omit');
+      assert.strictEqual(mo.cache, 'no-store');
+      assert.deepStrictEqual(Array.from(r.cbDiag), ['tab ctx 200 public url', 'master bg 200 parsed']);
+    }
+    // 2. first master fetch fails (403 session_duplicated): new token, fetched once, success
+    {
+      const srv = mkServer((u) => u === MASTER ? ok('w3: session_duplicated', 403) : ok(BODY), [MASTER, MASTER2]);
+      const r = await mk(srv.f).resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbPair, JSON.stringify(r));
+      assert.strictEqual(srv.count(MASTER), 1);
+      assert.strictEqual(srv.count(MASTER2), 1);
+      assert.ok(/master bg 403 \[w3: session_duplicated\]/.test(r.cbDiag.join(' | ')), JSON.stringify(r.cbDiag));
+      assert.ok(/master2 bg 200 parsed/.test(r.cbDiag.join(' | ')));
+    }
+    // 3. network error (TypeError) on the first master: that token is never fetched again
+    {
+      const srv = mkServer((u) => { if (u === MASTER) throw new TypeError('Failed to fetch'); return ok(BODY); }, [MASTER, MASTER2]);
+      const r = await mk(srv.f).resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbPair);
+      assert.strictEqual(srv.count(MASTER), 1);
+      assert.strictEqual(srv.count(MASTER2), 1);
+    }
+    // 4. both fail: cbFailed, no url (nothing forwarded), each token fetched at most once
+    {
+      const srv = mkServer(() => ok('w3: Forbidden', 403), [MASTER, MASTER2]);
+      const r = await mk(srv.f).resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbFailed && !r.url && !r.cbPair, JSON.stringify(r));
+      assert.strictEqual(r.cbFailed, 'HTTP 403 [w3: Forbidden]');
+      assert.strictEqual(srv.count(MASTER), 1);
+      assert.strictEqual(srv.count(MASTER2), 1);
+      assert.ok(!/token=/.test(r.cbDiag.join(' ')));
+    }
+    // 5. retry lookup returns the SAME token: not fetched a second time
+    {
+      const srv = mkServer(() => ok('w3: Forbidden', 403), [MASTER]);
+      const r = await mk(srv.f).resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbFailed);
+      assert.strictEqual(srv.count(MASTER), 1);
+      assert.ok(/same token again, not fetched/.test(r.cbDiag.join(' | ')));
+    }
+    // 6. lookup failure: room page as before (nothing spent)
+    {
+      const srv = mkServer(() => ok('', 404), []);
+      srv.f = null;
+      const c = mk(async () => ok({}, 403));
+      const r = await c.resolveSite(ROOMURL, TAB);
+      assert.ok(r.cbFailed && !r.url, JSON.stringify(r));   // no room-page fallback
+    }
+    console.log('chunklist pair end-to-end (mocked, 1.11.14) tests passed');
   })().catch((e) => { console.error(e); process.exit(1); });
+}
+
+// ---------- 1.9.6.0: Chaturbate proxy + no room-page fallback ----------
+{
+  const fs5 = require('fs'), path5 = require('path'), cp5 = require('child_process');
+  const csPath = [path5.join(root, 'local', 'GridPlayerOpen.cs'), path5.join(root, 'companion', 'windows', 'GridPlayerOpen.cs')].find((p) => fs5.existsSync(p));
+  const cs = fs5.readFileSync(csPath, 'utf8');
+  for (const n of ['static void CbProxyHandle', 'CbProxyRewrite(LastMaster, null)', 'IsChaturbateRoomUrl(url)', 'GRIDPLAYER_CB_PROXY', '/cb/']) assert.ok(cs.includes(n), n);
+  assert.ok(!cs.includes('fallback=room page'));
+  const pyPath = [path5.join(root, 'local', 'gridplayer-cbmaster.py'), path5.join(root, 'companion', 'shared', 'gridplayer-cbmaster.py')].find((p) => fs5.existsSync(p));
+  const py = fs5.readFileSync(pyPath, 'utf8');
+  assert.ok(!py.includes('fallback=room page') && py.includes('def proxy_rewrite') && py.includes('return 3'));
+  const os = require('os');
+  const tmp = fs5.mkdtempSync(path5.join(os.tmpdir(), 'cbtest-'));
+  const env = Object.assign({}, process.env, { TMPDIR: tmp });
+  const run = (a) => cp5.spawnSync('python3', [pyPath, a], { encoding: 'utf8', env });
+  let r = run('https://chaturbate.com/room_a/');
+  assert.strictEqual(r.status, 3); assert.strictEqual(r.stdout.trim(), '');
+  r = run('https://chaturbate.com/room_a/#gp_diag=x');
+  assert.strictEqual(r.status, 3); assert.strictEqual(r.stdout.trim(), '');
+  // pair: served master points at loopback /cb/ paths
+  const V = 'https://e.live.mmcdn.com/v1/edge/streams/origin.bob.01M9QNVM487T8598R7F1GXTSK0/chunklist_4_video_1_llhls.m3u8?session=S';
+  const A = V.replace('video', 'audio');
+  r = run(V + '#gp_audio=' + encodeURIComponent(A) + '&gp_source=' + encodeURIComponent('https://chaturbate.com/bob/') + '&gp_bw=5000000');
+  assert.strictEqual(r.status, 0);
+  const loop = r.stdout.trim().split('#')[0];
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/bob\.m3u8$/.test(loop), loop);
+  const body = cp5.spawnSync('curl', ['-s', loop], { encoding: 'utf8' }).stdout;
+  assert.ok(/URI="http:\/\/127\.0\.0\.1:\d+\/cb\/\d+\/chunklist_4_audio/.test(body), body);
+  assert.ok(/http:\/\/127\.0\.0\.1:\d+\/cb\/\d+\/chunklist_4_video/.test(body), body);
+  assert.ok(!body.includes('mmcdn.com'), body);
+  cp5.spawnSync('pkill', ['-f', 'gridplayer-cbmaster']);
+  console.log('helper 1.9.6.0 proxy / no room-page fallback tests passed');
 }

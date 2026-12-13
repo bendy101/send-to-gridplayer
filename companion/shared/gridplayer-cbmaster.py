@@ -10,8 +10,11 @@ usage: gridplayer-cbmaster.py <url>   where <url> is one of
      best variant (+ audio) and cached.
   3. a room page with #gp_diag=<text>: just logged and cleaned.
 The master text is served on http://127.0.0.1:<port>/<room>.m3u8, and that URL is printed with
-#gp_source=<room page> appended. Never calls chaturbate.com. If the token-master fetch fails, the room page URL
-is printed instead (GridPlayer's own resolver plays that). Then it detaches and keeps serving until GridPlayer
+#gp_source=<room page> appended. Never calls chaturbate.com. On failure (token-master fetch failed, invalid pair, a room page) it prints
+NOTHING and exits 3: the room page never plays in GridPlayer, so the launcher must not start it.
+For a chunklist pair the chunklists and segments are fetched through this server (paths /cb/<n>/...),
+like the loopback proxies for other sites; GRIDPLAYER_CB_PROXY=0 serves the direct CDN URLs instead.
+Exit status 3 = "handled, do not launch GridPlayer". Then it detaches and keeps serving until GridPlayer
 has been gone for 3 minutes (8 h at most). gp_diag is logged to ${TMPDIR:-/tmp}/GridPlayer/cb.log and never
 passed on. Prints nothing if the URL is none of these.
 """
@@ -197,14 +200,57 @@ def with_marker(text, page):
     return "\n".join(lines)
 
 class State:
+    proxy = False
     master = ""
     last = time.time()
+
+class Proxy:
+    port = 0
+    by_id = {}
+    ids = {}
+    logged = 0
+    lock = threading.Lock()
+
+def proxy_local(absu):
+    with Proxy.lock:
+        i = Proxy.ids.get(absu)
+        if i is None:
+            i = str(len(Proxy.ids) + 1)
+            Proxy.ids[absu] = i
+            Proxy.by_id[i] = absu
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", urlparse(absu).path.rsplit("/", 1)[-1] or "media")
+    return "http://127.0.0.1:%d/cb/%s/%s" % (Proxy.port, i, name)
+
+def proxy_rewrite(text, base):
+    out = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith("#"):
+            line = re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + proxy_local(urljoin(base, m.group(1)) if base else m.group(1)) + '"', line)
+        elif line.strip():
+            line = proxy_local(urljoin(base, line.strip()) if base else line.strip())
+        out.append(line)
+    return "\n".join(out)
+
+def proxy_fetch(upstream, rng, method):
+    hdrs = {"User-Agent": UA, "Referer": "https://chaturbate.com/", "Origin": "https://chaturbate.com", "Accept": "*/*"}
+    if rng:
+        hdrs["Range"] = rng
+    req = Request(upstream, headers=hdrs, method=method)
+    try:
+        return urlopen(req, timeout=15, context=ssl.create_default_context())
+    except Exception as e:
+        if hasattr(e, "code"):
+            return e          # HTTPError: pass the upstream status through
+        raise
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     def log_message(self, *a): pass
     def do_HEAD(self): self.do_GET()
     def do_GET(self):
+        m = re.match(r"^/cb/(\d+)/", self.path)
+        if m and Proxy.port:
+            return self.proxy(m.group(1))
         body = State.master.encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.apple.mpegurl")
@@ -214,6 +260,48 @@ class H(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
         State.last = time.time()
+
+    def proxy(self, i):
+        State.last = time.time()
+        upstream = Proxy.by_id.get(i)
+        if not upstream:
+            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+        is_head = self.command == "HEAD"
+        try:
+            r = proxy_fetch(upstream, self.headers.get("Range"), "HEAD" if is_head else "GET")
+            code = r.code if hasattr(r, "code") else r.status
+            is_pl = ".m3u8" in urlparse(upstream).path.lower()
+            if code >= 400 or is_pl or Proxy.logged < 6:
+                Proxy.logged += 1
+                cb_log("proxy %s %s -> %s" % ("HEAD" if is_head else "GET", redact(upstream), code))
+            if is_pl and 200 <= code < 300 and not is_head:
+                body = proxy_rewrite(r.read().decode("utf-8", "replace"), r.geturl() or upstream).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(code)
+            for h in ("Content-Type", "Content-Length", "Content-Range"):
+                v = r.headers.get(h) if r.headers else None
+                if v:
+                    self.send_header(h, v)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not is_head:
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception as e:
+            cb_log("proxy error %s: %s" % (type(e).__name__, e))
+            try:
+                self.send_response(502); self.send_header("Content-Length", "0"); self.end_headers()
+            except Exception:
+                pass
 
 def gridplayer_running():
     try:
@@ -225,6 +313,10 @@ def serve(text, slug, page):
     State.master = text
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     port = srv.server_address[1]
+    if State.proxy:
+        Proxy.port = port
+        State.master = proxy_rewrite(text, None)
+        cb_log("proxy: chunklists and segments are fetched through 127.0.0.1 (GRIDPLAYER_CB_PROXY=0 turns this off)")
     out = "http://127.0.0.1:%d/%s.m3u8" % (port, quote(slug or "stream", safe=""))
     if page:
         out += "#gp_source=" + quote(page, safe="")
@@ -275,19 +367,22 @@ def main():
         page = room_page(slug, src)
         text = build_pair_master(url, audio, bw, res, codecs, fps)
         if not text:
-            cb_log("pair: invalid input, fallback=video chunklist only")
-            print(url, flush=True)
-            return 0
+            cb_log("pair: invalid input, nothing launched")
+            return 3
         cb_log("pair: built one-variant master video=%s audio=%s bw=%s res=%s codecs=%s fps=%s" %
                (redact(url), redact(audio) if audio else "(none)", bw, res, codecs, fps))
+        State.proxy = os.environ.get("GRIDPLAYER_CB_PROXY", "1") != "0"
         srv = serve(with_marker(text, page), slug, page)
         detach(srv, lambda: (probe("video", url), audio and probe("audio", audio)))
         return 0
 
     url, src = split_source(raw)
     if not (url.startswith("http") and ".m3u8" in url.lower() and re.search(r"[?&]token=", url, re.I)):
+        if kind == "room page":
+            cb_log("room page received, nothing launched (room pages do not play in GridPlayer)")
+            return 3
         if diag:
-            print(raw, flush=True)   # room page etc.: only gp_diag was removed
+            print(raw, flush=True)   # other URLs that only carried gp_diag: pass on without it
             return 0
         return 1
     slug = mmcdn_slug(url)
@@ -306,13 +401,10 @@ def main():
             body = e.read(120).decode("utf-8", "replace").replace("\n", " ")
         except Exception:
             pass
-        cb_log("token master GET %s failed: %s %s%s; fallback=room page %s" %
+        cb_log("token master GET %s failed: %s %s%s; nothing launched (no room-page fallback)" %
                (redact(url), getattr(e, "code", type(e).__name__), getattr(e, "reason", e),
-                " body=[%s]" % redact(body) if body else "", page))
-        # The single fetch failed (e.g. 403): give GridPlayer the room page instead.
-        if page:
-            print(page, flush=True)
-        return 0
+                " body=[%s]" % redact(body) if body else ""))
+        return 3
     detach(serve(text, slug, page))
     return 0
 
