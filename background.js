@@ -807,6 +807,114 @@ function canonicalChaturbateRoomUrl(slug) {
   return 'https://chaturbate.com/' + encodeURIComponent(slug) + '/';
 }
 
+// 1.11.12: resolve a room to a fresh HLS master from inside Chrome, so
+// GridPlayer's yt-dlp does not have to call Chaturbate (rate-limited).
+// Order: api/chatvideocontext/<room>/ (GET, what the web player uses), then
+// get_edge_hls_url_ajax/ (POST). Runs in the active tab when that tab is on a
+// Chaturbate-family host (same-origin, real cookies), otherwise from the
+// service worker with credentials. Returns { url } | { status } | null.
+const CB_OFFLINE = new Set(['offline', 'private', 'away', 'password protected', 'hidden']);
+
+// Injected into the page. Self-contained.
+async function cbFetchStreamInPage(slug) {
+  const pick = (j) => {
+    if (!j || typeof j !== 'object') return null;
+    const u = j.hls_source || j.url;
+    if (typeof u === 'string' && /^https?:\/\//i.test(u)) return { url: u };
+    const st = j.room_status;
+    if (typeof st === 'string' && st && st !== 'public') return { status: st };
+    return null;
+  };
+  try {
+    const r = await fetch('/api/chatvideocontext/' + encodeURIComponent(slug) + '/', {
+      credentials: 'include', headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+    });
+    if (r.ok) { const hit = pick(await r.json()); if (hit) return hit; }
+  } catch (e) { /* try ajax */ }
+  try {
+    const m = /(?:^|;\s*)csrftoken=([^;]+)/.exec(document.cookie || '');
+    const headers = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Accept': 'application/json'
+    };
+    if (m) headers['X-CSRFToken'] = decodeURIComponent(m[1]);
+    const r = await fetch('/get_edge_hls_url_ajax/', {
+      method: 'POST', credentials: 'include', headers,
+      body: 'room_slug=' + encodeURIComponent(slug)
+    });
+    if (r.ok) { const hit = pick(await r.json()); if (hit) return hit; }
+  } catch (e) { /* fall through */ }
+  return null;
+}
+
+function cbPickStream(j) {
+  if (!j || typeof j !== 'object') return null;
+  const u = j.hls_source || j.url;
+  if (typeof u === 'string' && /^https?:\/\//i.test(u)) return { url: u };
+  const st = j.room_status;
+  if (typeof st === 'string' && st && st !== 'public') return { status: st };
+  return null;
+}
+
+async function cbFetchStreamFromWorker(slug) {
+  const base = 'https://chaturbate.com/';
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch(base + 'api/chatvideocontext/' + encodeURIComponent(slug) + '/', {
+      credentials: 'include', signal: ctl.signal,
+      headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+    });
+    clearTimeout(t);
+    if (r.ok) { const hit = cbPickStream(await r.json()); if (hit) return hit; }
+  } catch (e) { /* try ajax */ }
+  try {
+    let csrf = null;
+    try {
+      const c = chrome.cookies && await chrome.cookies.get({ url: base, name: 'csrftoken' });
+      csrf = c && c.value;
+    } catch (e) { /* no cookies permission */ }
+    const headers = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Accept': 'application/json'
+    };
+    if (csrf) headers['X-CSRFToken'] = csrf;
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch(base + 'get_edge_hls_url_ajax/', {
+      method: 'POST', credentials: 'include', headers, signal: ctl.signal,
+      body: 'room_slug=' + encodeURIComponent(slug)
+    });
+    clearTimeout(t);
+    if (r.ok) { const hit = cbPickStream(await r.json()); if (hit) return hit; }
+  } catch (e) { /* fall through */ }
+  return null;
+}
+
+async function resolveChaturbateStream(slug, tab) {
+  let hit = null;
+  try {
+    if (tab && tab.id != null && isChaturbateFamilyUrl(tab.url || '')) {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: cbFetchStreamInPage,
+        args: [slug]
+      });
+      hit = res && res[0] ? res[0].result : null;
+    }
+  } catch (e) { hit = null; }
+  if (!hit) {
+    try { hit = await cbFetchStreamFromWorker(slug); } catch (e) { hit = null; }
+  }
+  if (hit && hit.status && !CB_OFFLINE.has(String(hit.status).toLowerCase())) {
+    // Unknown status (e.g. age gate text): let the room URL path handle it.
+    return null;
+  }
+  return hit || null;
+}
+
 // Unused by default. Kept so the old token-master fetch can be restored.
 // Do not call this on a public room unless you intend to consume the token.
 async function resolveChaturbateRoomViaAjax(slug) {
@@ -832,9 +940,15 @@ async function resolveChaturbateRoomViaAjax(slug) {
   return null;
 }
 
-async function resolveSite(url) {
+async function resolveSite(url, tab) {
   const slug = chaturbateRoomFromUrl(url);
-  if (slug) return { url: canonicalChaturbateRoomUrl(slug) };
+  if (slug) {
+    const room = canonicalChaturbateRoomUrl(slug);
+    const hit = await resolveChaturbateStream(slug, tab);
+    if (hit && hit.url) return { url: hit.url, cbStream: true, cbRoom: room };
+    if (hit && hit.status) return { status: hit.status };
+    return { url: room };
+  }
   const sc = stripchatRoomFromUrl(url);
   if (sc) return resolveStripchatRoom(sc);
   return null;
@@ -1170,11 +1284,12 @@ async function upgradeToStream(resolved, tab) {
   if (!resolved.resolvable && !resolved.siteOnly) return out;
   if (!isHttpUrl(url) || looksLikeStream(url)) return out;
 
-  const site = await resolveSite(url);
+  const site = await resolveSite(url, tab);
   if (site && site.url) {
     out.url = site.url;
     // Chaturbate is a room page (GridPlayer/yt-dlp); Stripchat is an HLS master.
     out.kind = (chaturbateRoomFromUrl(site.url) || stripchatRoomFromUrl(site.url)) ? null : 'hls';
+    if (site.cbStream) { out.cbStream = true; out.cbRoom = site.cbRoom; }
     return out;
   }
   if (site && site.status) {
@@ -1255,6 +1370,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   let openUrl = decided.openUrl;
   if (decided.route === 'sniffed' || decided.route === 'referer-proxy') {
     openUrl = withGpSource(openUrl, sourcePageForTarget(resolved, info, tab));
+  } else if (up.cbStream && /^https?:/i.test(openUrl)) {
+    // Fresh room stream resolved in the browser: remember the room page
+    // (the thumbnail's room, not the listing page).
+    openUrl = withGpSource(openUrl, up.cbRoom);
   }
   let opened = false;
   try {

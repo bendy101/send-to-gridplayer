@@ -470,7 +470,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.11');
+  assert.strictEqual(man.version, '1.11.12');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -549,4 +549,37 @@ console.log('all route tests passed');
   // non-http cursor link ignored
   assert.strictEqual(k.sourcePageForTarget({ url: PREV, onMedia: true }, { pageUrl: MAIN, linkUrl: 'javascript:void(0)' }, { url: MAIN }), MAIN);
   console.log('cursor link gp_source 1.11.11 tests passed');
+}
+
+// ---------- 1.11.12: Chaturbate room -> fresh stream resolved in Chrome ----------
+{
+  assert.strictEqual(typeof extractFn('cbPickStream'), 'string');
+  const c = { URL };
+  vm.createContext(c);
+  vm.runInContext(['cbPickStream'].map(extractFn).join('\n'), c);
+  assert.strictEqual(JSON.stringify(c.cbPickStream({ hls_source: 'https://edge.example/llhls.m3u8?token=x' })),
+    JSON.stringify({ url: 'https://edge.example/llhls.m3u8?token=x' }));
+  assert.strictEqual(JSON.stringify(c.cbPickStream({ success: true, url: 'https://edge.example/llhls.m3u8?token=y' })),
+    JSON.stringify({ url: 'https://edge.example/llhls.m3u8?token=y' }));
+  assert.strictEqual(JSON.stringify(c.cbPickStream({ room_status: 'offline' })), JSON.stringify({ status: 'offline' }));
+  assert.strictEqual(c.cbPickStream({ room_status: 'public' }), null);
+  assert.strictEqual(c.cbPickStream({ hls_source: '' }), null);
+  assert.strictEqual(c.cbPickStream(null), null);
+  // injected function is self-contained (no references to background scope)
+  const inj = extractFn('cbFetchStreamInPage');
+  assert.ok(!/\bcbPickStream\b|\bchrome\./.test(inj));
+  assert.ok(inj.includes('/api/chatvideocontext/') && inj.includes('/get_edge_hls_url_ajax/'));
+  // wiring
+  assert.ok(/resolveSite\(url, tab\)/.test(bg));
+  assert.ok(bg.includes('up.cbStream && /^https?:/i.test(openUrl)'));
+  assert.ok(bg.includes('withGpSource(openUrl, up.cbRoom)'));
+  // gp_source uses the room, not the listing
+  const g = { encodeURIComponent, URL };
+  vm.createContext(g);
+  vm.runInContext("const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+    ['isCleanHttpUrl', 'stripGpSource', 'withGpSource'].map(extractFn).join('\n'), g);
+  const master = 'https://edge.example/v1/edge/streams/origin.room_a.01ABC/llhls.m3u8?token=t';
+  assert.strictEqual(g.withGpSource(master, 'https://chaturbate.com/room_a/'),
+    master + '#gp_source=' + encodeURIComponent('https://chaturbate.com/room_a/'));
+  console.log('chaturbate 1.11.12 tests passed');
 }
