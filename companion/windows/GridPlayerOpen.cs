@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.7.0")]
-[assembly: AssemblyFileVersion("1.9.7.0")]
+[assembly: AssemblyVersion("1.9.8.0")]
+[assembly: AssemblyFileVersion("1.9.8.0")]
 
 internal static class Program
 {
@@ -149,6 +149,7 @@ internal static class Program
             string pCodecs = TakeFragParam(ref cbUrl, "gp_codecs");
             string pFps = TakeFragParam(ref cbUrl, "gp_fps");
             string pBridge = TakeFragParam(ref cbUrl, "gp_bridge");
+            string pMaster = TakeFragParam(ref cbUrl, "gp_master");   // 1.9.8.0: whole master, base64url
             if (!string.IsNullOrEmpty(pBridge) && Regex.IsMatch(pBridge, "^[a-f0-9]{32}$") &&
                 !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_BRIDGE"), "0", StringComparison.Ordinal))
             {
@@ -160,6 +161,13 @@ internal static class Program
             if (string.IsNullOrEmpty(pSlug)) pSlug = SlugFromRoomPage(cbSource);
             if (string.IsNullOrEmpty(pSlug)) pSlug = "stream";
             string pText = BuildPairMaster(cbUrl, pAudio, pBw, pRes, pCodecs, pFps);
+            string mText = null;
+            string mInfo = "";
+            if (pText != null && !string.IsNullOrEmpty(pMaster))
+            {
+                mText = BuildAllVariantMaster(pMaster, out mInfo);
+                if (mText != null) pText = mText;
+            }
             if (pText != null)
             {
                 string pLocal = StoreMaster(pSlug, InsertSourceMarker(pText, CbRoomPage(pSlug)));
@@ -168,9 +176,16 @@ internal static class Program
                     target = pLocal;
                     masterSlug = pSlug;
                     haveMaster = true;
+                    if (mText != null)
+                        CbLog("pair: built all-quality master " + mInfo + " (best video=" + CbRedact(cbUrl) +
+                              ", audio=" + (string.IsNullOrEmpty(pAudio) ? "(none)" : CbRedact(pAudio)) + ")");
+                    else
+                    {
+                    if (!string.IsNullOrEmpty(pMaster)) CbLog("pair: gp_master not usable (" + mInfo + "), using the best quality only");
                     CbLog("pair: built one-variant master video=" + CbRedact(cbUrl) +
                           " audio=" + (string.IsNullOrEmpty(pAudio) ? "(none)" : CbRedact(pAudio)) +
                           " bw=" + pBw + " res=" + pRes + " codecs=" + pCodecs + " fps=" + pFps);
+                    }
                     string pv = cbUrl, pa = pAudio;
                     if (!BridgeOn)
                         ThreadPool.QueueUserWorkItem(delegate { CbProbe("video", pv); if (!string.IsNullOrEmpty(pa)) CbProbe("audio", pa); });
@@ -1101,6 +1116,98 @@ internal static class Program
         return sb.ToString();
     }
 
+    static bool FullMasterStored;
+
+    static string B64UrlDecode(string s)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length > 40000) return null;
+        s = s.Replace('-', '+').Replace('_', '/');
+        while (s.Length % 4 != 0) s += "=";
+        try { return Encoding.UTF8.GetString(Convert.FromBase64String(s)); }
+        catch { return null; }
+    }
+
+    // 1.9.8.0: rebuild the master with EVERY variant and audio rendition from
+    // the master text the extension fetched (gp_master, base64url), keeping the
+    // original order and attributes so GridPlayer's quality list matches.
+    // Low-latency tags are dropped. Returns null (and a reason in info) if the
+    // text is not a master whose URIs are all absolute mmcdn URLs.
+    static string BuildAllVariantMaster(string b64, out string info)
+    {
+        info = "";
+        string text = B64UrlDecode(b64);
+        if (text == null) { info = "bad base64"; return null; }
+        text = text.TrimStart('\uFEFF').Replace("\r\n", "\n").Replace("\r", "\n");
+        if (!text.TrimStart().StartsWith("#EXTM3U", StringComparison.Ordinal)) { info = "not a playlist"; return null; }
+        var sb = new StringBuilder();
+        int variants = 0, audios = 0;
+        string[] lines = text.Split('\n');
+        bool expectUri = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string l = lines[i].TrimEnd();
+            if (l.Trim().Length == 0) continue;
+            if (Regex.IsMatch(l, @"^#EXT-X-(PART|PART-INF|PRELOAD-HINT|SERVER-CONTROL|RENDITION-REPORT|SKIP)\b", RegexOptions.IgnoreCase))
+                continue;
+            if (l.StartsWith("#", StringComparison.Ordinal))
+            {
+                bool bad = false;
+                l = Regex.Replace(l, @"URI=""([^""]+)""", delegate(Match m)
+                {
+                    if (!CleanMmcdnUrl(m.Groups[1].Value) ||
+                        m.Groups[1].Value.IndexOf("://", StringComparison.Ordinal) < 0) { bad = true; }
+                    return m.Value;
+                });
+                if (bad) { info = "non-mmcdn URI"; return null; }
+                if (Regex.IsMatch(l, @"^#EXT-X-MEDIA:", RegexOptions.IgnoreCase) &&
+                    Regex.IsMatch(l, @"TYPE=AUDIO", RegexOptions.IgnoreCase)) audios++;
+                if (Regex.IsMatch(l, @"^#EXT-X-STREAM-INF", RegexOptions.IgnoreCase)) expectUri = true;
+                sb.Append(l).Append('\n');
+                continue;
+            }
+            if (!expectUri) continue;   // stray line
+            expectUri = false;
+            string u = l.Trim();
+            if (!CleanMmcdnUrl(u) || u.IndexOf("://", StringComparison.Ordinal) < 0) { info = "non-mmcdn variant"; return null; }
+            variants++;
+            sb.Append(u).Append('\n');
+        }
+        if (variants == 0) { info = "no variants"; return null; }
+        info = variants + " variants, " + audios + " audio renditions";
+        return sb.ToString();
+    }
+
+    // MUX mode: keep only the highest-BANDWIDTH variant (and the audio
+    // renditions) so ffmpeg muxes the best quality, as with the one-variant master.
+    static string BestVariantMaster(string master)
+    {
+        if (string.IsNullOrEmpty(master)) return master;
+        string[] lines = master.Replace("\r\n", "\n").Split('\n');
+        long bestBw = -1;
+        int bestIdx = -1;
+        for (int i = 0; i + 1 < lines.Length; i++)
+        {
+            if (!lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase)) continue;
+            Match m = Regex.Match(lines[i], @"[,:]BANDWIDTH=(\d+)", RegexOptions.IgnoreCase);
+            long bw = 0;
+            if (m.Success) long.TryParse(m.Groups[1].Value, out bw);
+            if (bw > bestBw) { bestBw = bw; bestIdx = i; }
+        }
+        if (bestIdx < 0) return master;
+        var sb = new StringBuilder();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase) && i != bestIdx)
+            {
+                i++;   // skip its URI line too
+                continue;
+            }
+            sb.Append(lines[i]);
+            if (i < lines.Length - 1) sb.Append('\n');
+        }
+        return sb.ToString();
+    }
+
     // Save the master under %TEMP%\GridPlayer\<slug>.m3u8 and cache it for the loopback server.
     static string StoreMaster(string slug, string text)
     {
@@ -1110,6 +1217,7 @@ internal static class Program
             Directory.CreateDirectory(dir);
             string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");
             File.WriteAllText(path, text, new UTF8Encoding(false));
+            FullMasterStored = Regex.Matches(text, @"^#EXT-X-STREAM-INF", RegexOptions.Multiline | RegexOptions.IgnoreCase).Count > 1;
             lock (MasterLock) { LastMaster = text; LastMasterAt = DateTime.UtcNow; }
             return path;
         }
@@ -1126,6 +1234,7 @@ internal static class Program
         if (string.IsNullOrEmpty(s)) return "";
         s = Regex.Replace(s, @"((?:token|session)(?:=|%3D))([^&#\s]{0,20})[^&#\s]*", "$1$2...", RegexOptions.IgnoreCase);
         s = Regex.Replace(s, @"(gp_bridge=)([a-f0-9]{0,4})[a-f0-9]*", "$1$2...", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"(gp_master=)[A-Za-z0-9_%-]{0,8}[A-Za-z0-9_%-]*", "$1$2...", RegexOptions.IgnoreCase);
         if (s.Length > 260) s = s.Substring(0, 260) + "...";
         return s;
     }
@@ -1980,6 +2089,7 @@ internal static class Program
                 MuxProc = null;
             }
             string master = CurrentMaster(slug);
+            if (FullMasterStored) master = BestVariantMaster(master);
             string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
             Directory.CreateDirectory(dir);
             string file = Path.Combine(dir, SafeFileSlug(slug) + "-mux.m3u8");

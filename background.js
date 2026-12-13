@@ -1027,6 +1027,27 @@ function cbParseMaster(text, baseUrl) {
   return out;
 }
 
+// ---- 1.11.16: pass every quality to the helper ----
+// Make every URI in the master absolute (variant lines and URI="..."), so the
+// helper can rebuild it without knowing the master's URL.
+function cbAbsoluteMaster(text, baseUrl) {
+  if (typeof text !== 'string') return null;
+  const abs = (u) => { try { return new URL(u.trim(), baseUrl).href; } catch (e) { return u; } };
+  return text.replace(/\r\n?/g, '\n').split('\n').map((l) => {
+    if (!l.trim()) return '';
+    if (l[0] === '#') return l.replace(/URI="([^"]+)"/g, (m, u) => 'URI="' + abs(u) + '"');
+    return abs(l);
+  }).join('\n');
+}
+
+// UTF-8 -> base64url without padding (goes in the #gp_master= fragment).
+function cbBase64Url(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x2000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x2000));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 // ---- 1.11.13: fetch the (single-use) token master INSIDE Chrome ----
 // 1.11.14: the token master is single-use, and a request made from the room
 // tab (credentials 'include', cross-origin to the CDN) reaches the server and
@@ -1050,6 +1071,8 @@ async function cbFetchMasterOnce(masterUrl, diag, label) {
   const snip = (t) => t ? ' [' + t.replace(/\s+/g, ' ').slice(0, 60) + ']' : '';
   if (res.ok && res.text && /#EXTM3U/i.test(res.text)) {
     const pair = cbParseMaster(res.text, masterUrl);
+    // 1.11.16: keep the whole master (all qualities + audio renditions), URIs made absolute.
+    if (pair) pair.master = cbAbsoluteMaster(res.text, masterUrl);
     diag.push(label + ' bg ' + res.st + (pair ? ' parsed' : ' unparsed'));
     return { pair, reason: pair ? null : 'playlist not recognised' + snip(res.text) };
   }
@@ -1066,6 +1089,8 @@ function buildCbPairUrl(pair, room, diagText, bridgeKey) {
   if (isCleanHttpUrl(room)) url = withGpParam(url, 'gp_source', room);
   if (diagText) url = withGpParam(url, 'gp_diag', diagText);
   if (bridgeKey && /^[a-f0-9]{32}$/.test(bridgeKey)) url = withGpParam(url, 'gp_bridge', bridgeKey);
+  // 1.11.16: the whole master, so GridPlayer lists every quality.
+  if (pair.master && /^#EXTM3U/.test(pair.master.trim()) && pair.master.length < 24000) url = withGpParam(url, 'gp_master', cbBase64Url(pair.master));
   if (pair.bandwidth) url = withGpParam(url, 'gp_bw', pair.bandwidth);
   if (pair.resolution && /^\d{2,5}x\d{2,5}$/.test(pair.resolution)) url = withGpParam(url, 'gp_res', pair.resolution);
   if (pair.codecs && /^[A-Za-z0-9.,]{3,80}$/.test(pair.codecs)) url = withGpParam(url, 'gp_codecs', pair.codecs);
@@ -1616,7 +1641,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (up.cbPair) {
     // Master fetched in Chrome: video + audio chunklists go to the helper,
     // which builds the one-variant master on loopback.
-    cbOutcome = 'chunklist pair' + (up.cbPair.audio ? ' +audio' : ' video only');
+    cbOutcome = "chunklist pair" + (up.cbPair.audio ? " +audio" : " video only") + (up.cbPair.master ? " all qualities" : "");
     // Chrome fetches the parts for the helper (the CDN refuses other clients).
     const bridgeKey = cbNewBridgeKey();
     up.cbDiag = up.cbDiag || [];

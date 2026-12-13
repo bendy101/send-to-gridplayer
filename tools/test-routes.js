@@ -471,7 +471,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.15');
+  assert.strictEqual(man.version, '1.11.16');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -606,7 +606,7 @@ console.log('all route tests passed');
   const csPath = cands.find((p) => fs3.existsSync(p));
   assert.ok(csPath, 'GridPlayerOpen.cs not found');
   const cs = fs3.readFileSync(csPath, 'utf8');
-  assert.ok(cs.includes('AssemblyVersion("1.9.7.0")') && cs.includes('AssemblyFileVersion("1.9.7.0")'));
+  assert.ok(cs.includes('AssemblyVersion("1.9.8.0")') && cs.includes('AssemblyFileVersion("1.9.8.0")'));
   const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
   assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
   // always on (only an explicit "0" disables it) and never needs the env var
@@ -774,7 +774,7 @@ console.log('all route tests passed');
         "const CB_HOST = /(^|\\.)(chaturbate\\.(com|eu|global)|uncams\\.com)$/i;\n" +
         extractConst('CB_OFFLINE') + '\n' + extractConst('CB_NOT_ROOMS') + '\n' +
         ['isChaturbateFamilyUrl', 'cbFetchStreamInPage', 'cbPickStream', 'cbFetchStreamFromWorker', 'cbFmtTries',
-         'resolveChaturbateStream', 'cbParseMaster', 'cbFetchMasterOnce', 'chaturbateRoomFromUrl',
+         'resolveChaturbateStream', 'cbParseMaster', 'cbAbsoluteMaster', 'cbFetchMasterOnce', 'chaturbateRoomFromUrl',
          'canonicalChaturbateRoomUrl', 'resolveSite'].map(extractFn).join('\n'), c);
       return c;
     };
@@ -968,3 +968,40 @@ console.log('all route tests passed');
   })().catch((e) => { console.error(e); process.exit(1); });
 }
 
+// ---------- 1.11.16 / helper 1.9.8.0: all qualities (gp_master) ----------
+{
+  const fs7 = require('fs'), path7 = require('path');
+  const g = { encodeURIComponent, URL, btoa, TextEncoder, Uint8Array };
+  vm.createContext(g);
+  vm.runInContext("const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+    ['isCleanHttpUrl', 'withGpParam', 'buildCbPairUrl', 'cbParseMaster', 'cbAbsoluteMaster', 'cbBase64Url', 'stripGpAll'].map(extractFn).join('\n'), g);
+  const B = 'https://edge30-waw.live.mmcdn.com/v1/edge/streams/origin.bob.X/';
+  const MASTER = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n' +
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="audio",DEFAULT=YES,URI="chunklist_5_audio_1_llhls.m3u8?session=S"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=5128000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud"\nchunklist_3_video_1_llhls.m3u8?session=S\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,AUDIO="aud"\nchunklist_2_video_1_llhls.m3u8?session=S\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud"\n' + B + 'chunklist_0_video_1_llhls.m3u8?session=S\n';
+  const masterUrl = B + 'llhls.m3u8?token=T';
+  const pair = g.cbParseMaster(MASTER, masterUrl);
+  pair.master = g.cbAbsoluteMaster(MASTER, masterUrl);
+  assert.ok(pair.master.includes('URI="' + B + 'chunklist_5_audio_1_llhls.m3u8?session=S"'));
+  assert.ok(pair.master.includes('\n' + B + 'chunklist_2_video_1_llhls.m3u8?session=S\n'));
+  assert.ok(!/URI="chunklist/.test(pair.master) && !/\nchunklist_/.test(pair.master));
+  const enc = g.cbBase64Url(pair.master);
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(enc));
+  assert.strictEqual(Buffer.from(enc, 'base64url').toString('utf8'), pair.master);
+  const url = g.buildCbPairUrl(pair, 'https://chaturbate.com/bob/', 'd', 'a'.repeat(32));
+  const m = /[&#]gp_master=([A-Za-z0-9_-]+)(?:&|$)/.exec(url.slice(url.indexOf('#')));
+  assert.ok(m, url);
+  assert.strictEqual(Buffer.from(m[1], 'base64url').toString('utf8'), pair.master);
+  assert.ok(!g.stripGpAll(url).includes('gp_'));
+  assert.ok(url.length < 8000, 'link length ' + url.length);
+  // helper source + python strips gp_master
+  const csPath = [path7.join(root, 'local', 'GridPlayerOpen.cs'), path7.join(root, 'companion', 'windows', 'GridPlayerOpen.cs')].find((p) => fs7.existsSync(p));
+  const cs = fs7.readFileSync(csPath, 'utf8');
+  for (const n of ['TakeFragParam(ref cbUrl, "gp_master")', 'static string BuildAllVariantMaster', 'static string BestVariantMaster', 'pair: built all-quality master'])
+    assert.ok(cs.includes(n), n);
+  const pyPath = [path7.join(root, 'local', 'gridplayer-cbmaster.py'), path7.join(root, 'companion', 'shared', 'gridplayer-cbmaster.py')].find((p) => fs7.existsSync(p));
+  assert.ok(fs7.readFileSync(pyPath, 'utf8').includes('take_param(url, "gp_master")'));
+  console.log('all qualities 1.11.16 / helper 1.9.8.0 (gp_master) tests passed');
+}
