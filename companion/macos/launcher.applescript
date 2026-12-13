@@ -47,6 +47,11 @@ on open location this_URL
 		if refUrl is "" then
 			set scUrl to my startStripchat(decoded)
 			if scUrl is not "" then set target to scUrl
+			if scUrl is "" then
+				-- Chaturbate token master: fetched once, cached copy served on loopback (or the room page if the fetch fails).
+				set cbUrl to my startCbMaster(decoded)
+				if cbUrl is not "" then set target to cbUrl
+			end if
 		end if
 	end if
 
@@ -81,6 +86,17 @@ on startStripchat(src)
 		return ""
 	end try
 end startStripchat
+
+on startCbMaster(src)
+	-- Chaturbate llhls master with a single-use token: loopback copy from gridplayer-cbmaster.py, or "".
+	try
+		if (do shell script "printf %s \"${GRIDPLAYER_CB_REWRITE:-1}\"") is "0" then return ""
+		set cmd to "case " & quoted form of src & " in *mmcdn.com/*.m3u8*token=*) ;; *) exit 0 ;; esac; M=\"$HOME/Library/Application Support/GridPlayerProto/gridplayer-cbmaster.py\"; [ -f \"$M\" ] || exit 0; PY=$(command -v python3 || echo /usr/bin/python3); $PY \"$M\" " & quoted form of src & " 2>/dev/null | head -n1"
+		return do shell script cmd
+	on error
+		return ""
+	end try
+end startCbMaster
 
 on startMux(pl)
 	-- Returns http://127.0.0.1:<port>/<slug>.ts from gridplayer-mux.py, or "" (then the playlist file is used).

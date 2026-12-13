@@ -343,6 +343,20 @@ if [ -z "$playlist" ] && command -v python3 >/dev/null 2>&1 \
   fi
 fi
 
+# Chaturbate token master (llhls.m3u8?token=..., single-use): fetch it once, cut it down and serve the
+# cached copy on loopback so GridPlayer never touches the token. Never calls chaturbate.com; if the one
+# fetch fails the helper prints the room page (from #gp_source=) and GridPlayer resolves that itself.
+if [ -z "$playlist" ] && [ "${GRIDPLAYER_CB_REWRITE:-1}" != 0 ] && command -v python3 >/dev/null 2>&1 \
+   && [[ "$url" =~ ^https?://[a-z0-9.-]*mmcdn\.com/.*\.m3u8\?([^#]*&)?token= ]]; then
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  cbpy="$here/gridplayer-cbmaster.py"
+  [ -f "$cbpy" ] || cbpy="$here/../shared/gridplayer-cbmaster.py"
+  if [ -f "$cbpy" ]; then
+    cb="$(python3 "$cbpy" "$url" 2>/dev/null | head -n1 || true)"
+    case "$cb" in http://127.0.0.1:*|https://*) url="$cb" ;; esac
+  fi
+fi
+
 # Mux the separate audio + video renditions into one TS stream (see header).
 if [ -n "$playlist" ] && [ "${GRIDPLAYER_MUX:-0}" = 1 ] && command -v python3 >/dev/null 2>&1 \
    && grep -qiE '^#EXT-X-MEDIA:.*TYPE=AUDIO.*URI=' "$playlist" 2>/dev/null; then

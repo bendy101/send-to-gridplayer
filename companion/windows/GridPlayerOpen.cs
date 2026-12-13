@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.3.0")]
-[assembly: AssemblyFileVersion("1.9.3.0")]
+[assembly: AssemblyVersion("1.9.4.0")]
+[assembly: AssemblyFileVersion("1.9.4.0")]
 
 internal static class Program
 {
@@ -114,26 +114,32 @@ internal static class Program
         string target = url;
         string masterSlug = null;
         bool haveMaster = false;
-        // Chaturbate token-master rewrite is off by default: GridPlayer's
-        // yt-dlp plays https://chaturbate.com/<room>/ directly (quality menu).
-        // Set GRIDPLAYER_CB_REWRITE=1 to restore the old loopback playlist.
-        if (IsTokenMaster(url) &&
-            string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "1", StringComparison.Ordinal))
+        // Chaturbate / mmcdn token master (llhls.m3u8?token=...): the token is
+        // single-use, so GridPlayer must never fetch it. Fetch it exactly once
+        // here, cut it down to the best variant (+ audio) and serve that cached
+        // text on loopback. Never calls chaturbate.com. The room page comes from
+        // the incoming #gp_source= (stripped before fetching). If the one fetch
+        // fails (403), GridPlayer is given the room page instead (its own
+        // resolver), or the original URL if no room page is known.
+        // GRIDPLAYER_CB_REWRITE=0 turns this off (pass the URL through as-is).
+        string cbSource;
+        string cbUrl = StripGpSource(url, out cbSource);
+        if (!dryRun && IsTokenMaster(cbUrl) && MmcdnSlug(cbUrl) != null &&
+            !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "0", StringComparison.Ordinal))
         {
-            string slug = MmcdnSlug(url);
-            string local = TryRewriteTokenMaster(url, slug);
-            // Token already consumed (403 / no STREAM-INF): mint a fresh one.
-            if (string.IsNullOrEmpty(local) && !string.IsNullOrEmpty(slug))
-            {
-                string fresh = RefreshChaturbateToken(slug);
-                if (!string.IsNullOrEmpty(fresh))
-                    local = TryRewriteTokenMaster(fresh, slug);
-            }
+            string slug = MmcdnSlug(cbUrl);
+            CbSourcePage = cbSource;
+            string local = TryRewriteTokenMaster(cbUrl, slug);
             if (!string.IsNullOrEmpty(local))
             {
                 target = local;
                 masterSlug = slug;
                 haveMaster = true;
+            }
+            else
+            {
+                string room = SourceMarkerLine(cbSource).Length > 0 ? cbSource : ChaturbatePageUrl(slug);
+                if (!string.IsNullOrEmpty(room)) { url = room; target = room; }
             }
         }
 
@@ -231,7 +237,7 @@ internal static class Program
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 string cbSlug = !string.IsNullOrEmpty(masterSlug) ? masterSlug : MmcdnSlug(url);
                 target = AppendGpSource("http://127.0.0.1:" + port + "/" + SafeFileSlug(cbSlug) + (mux ? ".ts" : ".m3u8"),
-                                        ChaturbatePageUrl(cbSlug));
+                                        CbRoomPage(cbSlug));
             }
             catch
             {
@@ -374,7 +380,12 @@ internal static class Program
     {
         lock (MasterLock)
         {
-            if (!string.IsNullOrEmpty(slug) && (DateTime.UtcNow - LastMasterAt).TotalSeconds > 25)
+            // The master is fetched once (the token is single-use) and served
+            // from this cache for every request. Re-minting a token through
+            // chaturbate.com (rate-limited) only happens if explicitly enabled.
+            if (!string.IsNullOrEmpty(slug) &&
+                string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REFRESH"), "1", StringComparison.Ordinal) &&
+                (DateTime.UtcNow - LastMasterAt).TotalSeconds > 25)
             {
                 string keep = LastMaster;
                 try
@@ -402,6 +413,35 @@ internal static class Program
     static string RefUrl;
     static string RefReferer;
     static string RefSourcePage;   // #gp_source=<page> from the incoming fragment, if any
+    static string CbSourcePage;    // room page for a Chaturbate/mmcdn master, if known
+
+    // Remove gp_source from a URL's fragment and return the decoded value in
+    // `source` (null if absent or not a plain http(s) URL).
+    static string StripGpSource(string url, out string source)
+    {
+        source = null;
+        if (string.IsNullOrEmpty(url)) return url;
+        int hash = url.IndexOf('#');
+        if (hash < 0) return url;
+        string baseUrl = url.Substring(0, hash);
+        string frag = url.Substring(hash + 1);
+        Match m = Regex.Match(frag, @"(?:^|&)gp_source=([^&]*)", RegexOptions.IgnoreCase);
+        if (!m.Success) return url;
+        string v;
+        try { v = Uri.UnescapeDataString(m.Groups[1].Value); }
+        catch { v = m.Groups[1].Value; }
+        if (SourceMarkerLine(v).Length > 0) source = v;
+        string newFrag = Regex.Replace(frag, @"(?:^|&)gp_source=[^&]*", "", RegexOptions.IgnoreCase).Trim('&');
+        return newFrag.Length > 0 ? baseUrl + "#" + newFrag : baseUrl;
+    }
+
+    // Room page to advertise for a Chaturbate master: the one passed in, else
+    // https://chaturbate.com/<slug>/.
+    static string CbRoomPage(string slug)
+    {
+        if (SourceMarkerLine(CbSourcePage).Length > 0) return CbSourcePage;
+        return ChaturbatePageUrl(slug);
+    }
 
     // Add #gp_source=<percent-encoded source page> to a loopback URL handed to
     // GridPlayer, so the extension can offer / auto-open the source page when
@@ -1403,7 +1443,10 @@ internal static class Program
             req.Timeout = 10000;
             req.ReadWriteTimeout = 10000;
             req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            req.UserAgent = "Mozilla/5.0";
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+            req.Referer = "https://chaturbate.com/";
+            req.Headers["Origin"] = "https://chaturbate.com";
+            req.Accept = "application/vnd.apple.mpegurl, application/x-mpegURL, */*";
             req.AllowAutoRedirect = true;
 
             string body;
@@ -1446,7 +1489,7 @@ internal static class Program
 
             if (string.IsNullOrEmpty(slug))
                 slug = MmcdnSlug(url);
-            outText = InsertSourceMarker(outText, ChaturbatePageUrl(slug));
+            outText = InsertSourceMarker(outText, CbRoomPage(slug));
             string dir = Path.Combine(Path.GetTempPath(), "GridPlayer");
             Directory.CreateDirectory(dir);
             string path = Path.Combine(dir, SafeFileSlug(slug) + ".m3u8");

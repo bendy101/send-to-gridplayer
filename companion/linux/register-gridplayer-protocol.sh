@@ -13,7 +13,8 @@ cp "$HERE/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-url.sh"
 cp "$HERE/../shared/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-mux.py"
 cp "$HERE/../shared/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-stripchat.py"
 cp "$HERE/../shared/gridplayer-referer.py" "$INSTALL_DIR/gridplayer-referer.py"
-chmod +x "$INSTALL_DIR/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-referer.py"
+cp "$HERE/../shared/gridplayer-cbmaster.py" "$INSTALL_DIR/gridplayer-cbmaster.py"
+chmod +x "$INSTALL_DIR/gridplayer-url.sh" "$INSTALL_DIR/gridplayer-mux.py" "$INSTALL_DIR/gridplayer-stripchat.py" "$INSTALL_DIR/gridplayer-referer.py" "$INSTALL_DIR/gridplayer-cbmaster.py"
 
 cat > "$DESKTOP" <<DESK
 [Desktop Entry]

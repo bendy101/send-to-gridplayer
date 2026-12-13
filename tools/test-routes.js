@@ -583,3 +583,55 @@ console.log('all route tests passed');
     master + '#gp_source=' + encodeURIComponent('https://chaturbate.com/room_a/'));
   console.log('chaturbate 1.11.12 tests passed');
 }
+
+// ---------- helper 1.9.4.0: fresh Chaturbate token master is served from the helper ----------
+{
+  // Routing: the fresh master is the 'mmcdn' route (-> helper), never the generic 'sniffed' one.
+  const MASTER = 'https://edge13-waw.live.mmcdn.com/v1/edge/streams/origin.room_a.01ABCDEFGH/llhls.m3u8?token=t';
+  const ROOM = 'https://chaturbate.com/room_a/';
+  const g = { encodeURIComponent, URL };
+  vm.createContext(g);
+  vm.runInContext("const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+    ['isCleanHttpUrl', 'stripGpSource', 'withGpSource'].map(extractFn).join('\n'), g);
+  const sent = g.withGpSource(MASTER, ROOM);
+  assert.ok(sent.endsWith('#gp_source=' + encodeURIComponent(ROOM)));
+  assert.strictEqual(chooseOpenRoute(MASTER, { needsReferer: true, referer: ROOM, onMedia: true }).route, 'mmcdn');
+  assert.strictEqual(chooseOpenRoute(sent, {}).route, 'mmcdn');
+  assert.strictEqual(chooseOpenRoute(MASTER, {}).openUrl, MASTER);
+
+  // Windows helper source (C# 3 / .NET 4 csc safe, version, behaviour switches)
+  const fs3 = require('fs'), path3 = require('path');
+  const cands = [path3.join(root, 'local', 'GridPlayerOpen.cs'), path3.join(root, 'companion', 'windows', 'GridPlayerOpen.cs')];
+  const csPath = cands.find((p) => fs3.existsSync(p));
+  assert.ok(csPath, 'GridPlayerOpen.cs not found');
+  const cs = fs3.readFileSync(csPath, 'utf8');
+  assert.ok(cs.includes('AssemblyVersion("1.9.4.0")') && cs.includes('AssemblyFileVersion("1.9.4.0")'));
+  const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
+  assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
+  // always on (only an explicit "0" disables it) and never needs the env var
+  assert.ok(cs.includes('GRIDPLAYER_CB_REWRITE"), "0"'));
+  assert.ok(!cs.includes('GRIDPLAYER_CB_REWRITE"), "1"'));
+  assert.ok(cs.includes('StripGpSource(url, out cbSource)'));
+  // single fetch: the master fetch uses browser-like headers and never the chaturbate API
+  const tryFn = cs.slice(cs.indexOf('static string TryRewriteTokenMaster'));
+  assert.ok(tryFn.includes('Chrome/') && tryFn.includes('req.Referer = "https://chaturbate.com/"') &&
+    tryFn.includes('"Origin"') && tryFn.includes('KeepBestVariant'));
+  const mainBlock = cs.slice(cs.indexOf('string cbSource;'), cs.indexOf('string refMedia, refReferer;'));
+  assert.ok(!mainBlock.includes('RefreshChaturbateToken') && !mainBlock.includes('get_edge_hls_url_ajax'));
+  // cached master served forever: refreshing is opt-in (GRIDPLAYER_CB_REFRESH=1)
+  const cur = cs.slice(cs.indexOf('static string CurrentMaster'), cs.indexOf('static string CurrentMaster') + 1200);
+  assert.ok(cur.includes('GRIDPLAYER_CB_REFRESH'));
+  // fallback to the room page on failure; loopback URL carries #gp_source
+  assert.ok(mainBlock.includes('target = room'));
+  assert.ok(cs.includes('CbRoomPage(cbSlug)') && cs.includes('AppendGpSource('));
+  assert.ok(cs.includes('GRIDPLAYER_MUX'));
+
+  // Linux/macOS twin
+  const pyCands = [path3.join(root, 'local', 'gridplayer-cbmaster.py'), path3.join(root, 'companion', 'shared', 'gridplayer-cbmaster.py')];
+  const py = pyCands.find((p) => fs3.existsSync(p));
+  assert.ok(py, 'gridplayer-cbmaster.py not found');
+  const pyText = fs3.readFileSync(py, 'utf8');
+  assert.ok(!/get_edge_hls_url_ajax|chatvideocontext/.test(pyText.replace(/"""[\s\S]*?"""/, '')));
+  assert.ok(pyText.includes('#EXT-X-SEND-TO-GRIDPLAYER:SOURCE=') && pyText.includes('#gp_source='));
+  console.log('helper 1.9.4.0 token-master tests passed');
+}
