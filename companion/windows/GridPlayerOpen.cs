@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.6.0")]
-[assembly: AssemblyFileVersion("1.9.6.0")]
+[assembly: AssemblyVersion("1.9.7.0")]
+[assembly: AssemblyFileVersion("1.9.7.0")]
 
 internal static class Program
 {
@@ -148,6 +148,13 @@ internal static class Program
             string pRes = TakeFragParam(ref cbUrl, "gp_res");
             string pCodecs = TakeFragParam(ref cbUrl, "gp_codecs");
             string pFps = TakeFragParam(ref cbUrl, "gp_fps");
+            string pBridge = TakeFragParam(ref cbUrl, "gp_bridge");
+            if (!string.IsNullOrEmpty(pBridge) && Regex.IsMatch(pBridge, "^[a-f0-9]{32}$") &&
+                !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_BRIDGE"), "0", StringComparison.Ordinal))
+            {
+                BridgeKey = pBridge;
+                BridgeOn = true;
+            }
             CbSourcePage = cbSource;
             string pSlug = MmcdnSlug(cbUrl);
             if (string.IsNullOrEmpty(pSlug)) pSlug = SlugFromRoomPage(cbSource);
@@ -165,7 +172,8 @@ internal static class Program
                           " audio=" + (string.IsNullOrEmpty(pAudio) ? "(none)" : CbRedact(pAudio)) +
                           " bw=" + pBw + " res=" + pRes + " codecs=" + pCodecs + " fps=" + pFps);
                     string pv = cbUrl, pa = pAudio;
-                    ThreadPool.QueueUserWorkItem(delegate { CbProbe("video", pv); if (!string.IsNullOrEmpty(pa)) CbProbe("audio", pa); });
+                    if (!BridgeOn)
+                        ThreadPool.QueueUserWorkItem(delegate { CbProbe("video", pv); if (!string.IsNullOrEmpty(pa)) CbProbe("audio", pa); });
                 }
             }
             if (!haveMaster)
@@ -173,7 +181,8 @@ internal static class Program
                 CbLog("pair: invalid input, nothing launched");
                 return 1;
             }
-            CbProxyOn = !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_PROXY"), "0", StringComparison.Ordinal);
+            CbProxyOn = BridgeOn ||
+                !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_PROXY"), "0", StringComparison.Ordinal);
         }
         else if (!dryRun && IsTokenMaster(cbUrl) && MmcdnSlug(cbUrl) != null &&
             !string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_CB_REWRITE"), "0", StringComparison.Ordinal))
@@ -286,18 +295,27 @@ internal static class Program
                 FfmpegPath = string.Equals(Environment.GetEnvironmentVariable("GRIDPLAYER_MUX"), "1", StringComparison.Ordinal)
                     ? FindFfmpeg() : null;
                 mux = FfmpegPath != null && MasterIsDemuxed(LastMaster);
-                listener = new TcpListener(IPAddress.Loopback, 0);
-                listener.Start();
+                listener = BridgeOn ? BridgeListen() : null;
+                if (listener == null)
+                {
+                    if (BridgeOn) CbLog("bridge: no free port in " + BridgePortFirst + "-" + BridgePortLast + ", the extension cannot connect");
+                    listener = new TcpListener(IPAddress.Loopback, 0);
+                    listener.Start();
+                }
                 int port = ((IPEndPoint)listener.LocalEndpoint).Port;
                 string cbSlug = !string.IsNullOrEmpty(masterSlug) ? masterSlug : MmcdnSlug(url);
                 target = AppendGpSource("http://127.0.0.1:" + port + "/" + SafeFileSlug(cbSlug) + (mux ? ".ts" : ".m3u8"),
                                         CbRoomPage(cbSlug));
-                if (CbProxyOn && !mux)
+                if (CbProxyOn && (!mux || BridgeOn))
                 {
                     CbProxyPort = port;
                     string pm = CbProxyRewrite(LastMaster, null);
                     lock (MasterLock) { LastMaster = pm; }
-                    CbLog("proxy: chunklists and segments are fetched through 127.0.0.1 (GRIDPLAYER_CB_PROXY=0 turns this off)");
+                    if (BridgeOn)
+                        CbLog("bridge: listening on 127.0.0.1:" + port + "; chunklists and segments are fetched by Chrome (extension bridge)" +
+                              (mux ? ", muxed by ffmpeg" : ""));
+                    else
+                        CbLog("proxy: chunklists and segments are fetched through 127.0.0.1 (GRIDPLAYER_CB_PROXY=0 turns this off)");
                 }
                 CbLog("serving " + target + (mux ? " (ffmpeg mux)" : ""));
             }
@@ -367,11 +385,14 @@ internal static class Program
                 if (listener.Pending())
                 {
                     TcpClient c = listener.AcceptTcpClient();
-                    lastRequest = DateTime.UtcNow;
+                    if (!BridgeOn) lastRequest = DateTime.UtcNow;
                     ThreadPool.QueueUserWorkItem(delegate { HandleClient(c, slug); });
                     continue;
                 }
                 Thread.Sleep(150);
+                // With the bridge, Chrome's polls must not keep the helper alive:
+                // only GridPlayer's own requests count.
+                if (BridgeOn && LastPlayerActivity > lastRequest) lastRequest = LastPlayerActivity;
                 double idle = (DateTime.UtcNow - lastRequest).TotalSeconds;
                 if (MuxClients() > 0) idle = 0;
                 MuxMaintain();
@@ -397,16 +418,30 @@ internal static class Program
                 c.SendTimeout = RefMode ? 0 : 4000;
                 NetworkStream ns = c.GetStream();
                 var buf = new byte[4096];
-                var head = new StringBuilder();
-                while (head.Length < 16384 && head.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) < 0)
+                var raw = new MemoryStream();
+                int headEnd = -1;
+                while (raw.Length < 16384 && headEnd < 0)
                 {
                     int n = ns.Read(buf, 0, buf.Length);
                     if (n <= 0) break;
-                    head.Append(Encoding.ASCII.GetString(buf, 0, n));
+                    raw.Write(buf, 0, n);
+                    headEnd = FindHeadEnd(raw.GetBuffer(), (int)raw.Length);
                 }
+                byte[] rawBytes = raw.ToArray();
+                int hLen = headEnd >= 0 ? headEnd + 4 : rawBytes.Length;
+                var head = new StringBuilder(Encoding.ASCII.GetString(rawBytes, 0, hLen));
+                byte[] extra = new byte[rawBytes.Length - hLen];
+                Buffer.BlockCopy(rawBytes, hLen, extra, 0, extra.Length);
                 string first = head.ToString().Split('\n')[0];
                 bool isHead = first.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
                 bool isGet = first.StartsWith("GET ", StringComparison.OrdinalIgnoreCase);
+                if (BridgeOn && first.IndexOf(" /bridge/", StringComparison.Ordinal) >= 0)
+                {
+                    try { c.SendTimeout = 10000; c.ReceiveTimeout = 15000; } catch { }
+                    BridgeHandle(ns, first, head.ToString(), extra);
+                    return;
+                }
+                if (BridgeOn) LastPlayerActivity = DateTime.UtcNow;
                 if (RefMode)
                 {
                     if (RefMode) { try { c.SendTimeout = 0; c.ReceiveTimeout = 0; } catch { } }
@@ -560,6 +595,7 @@ internal static class Program
     static string CbProxyRewrite(string text, string baseUrl)
     {
         var sb = new StringBuilder();
+        if (!string.IsNullOrEmpty(baseUrl)) text = StripLlHls(text);
         string[] lines = text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
         Uri baseUri = null;
         if (!string.IsNullOrEmpty(baseUrl)) { try { baseUri = new Uri(baseUrl); } catch { } }
@@ -610,6 +646,11 @@ internal static class Program
                 return;
             }
             string range = RefHeader(head, "Range");
+            if (BridgeOn)
+            {
+                BridgeServe(ns, upstream, range, isHead);
+                return;
+            }
             EnsureTls();
             var req = (HttpWebRequest)WebRequest.Create(upstream);
             req.Method = isHead ? "HEAD" : "GET";
@@ -690,6 +731,309 @@ internal static class Program
             }
             catch { }
         }
+    }
+
+    // ---- 1.9.7.0: "Chrome as fetcher" bridge ----
+    // The CDN only answers Chrome's own network stack, so the helper does not
+    // fetch chunklists/segments itself: the extension's offscreen document
+    // long-polls GET /bridge/next?key=K on this listener, fetches the URL it is
+    // given with Chrome's fetch(), and POSTs the answer to
+    // /bridge/result/<id>?key=K (status in X-GP-Status, type in
+    // X-GP-Content-Type, raw bytes as the body). The listener uses the first
+    // free port in 47811-47830 so the extension can find it; the 32-hex key
+    // (gp_bridge= in the incoming fragment) picks the right helper instance.
+    const int BridgePortFirst = 47811;
+    const int BridgePortLast = 47830;
+    static bool BridgeOn;
+    static string BridgeKey;
+    static DateTime LastPlayerActivity = DateTime.MinValue;
+    static readonly object BridgeLock = new object();
+    static readonly Queue<BridgeJob> BridgeQueue = new Queue<BridgeJob>();
+    static readonly Dictionary<int, BridgeJob> BridgeInflight = new Dictionary<int, BridgeJob>();
+    static int BridgeNextId = 1;
+    static DateTime BridgeLastPoll = DateTime.MinValue;
+    static bool BridgeSeen;
+    static bool BridgeGoneLogged;
+    static int BridgePollers;
+
+    class BridgeJob
+    {
+        public int Id;
+        public string Url;
+        public string Range;
+        public DateTime Created;
+        public readonly ManualResetEvent Done = new ManualResetEvent(false);
+        public int Status;
+        public string ContentType;
+        public string ContentRange;
+        public string FinalUrl;
+        public string Error;
+        public byte[] Body;
+    }
+
+    static TcpListener BridgeListen()
+    {
+        for (int p = BridgePortFirst; p <= BridgePortLast; p++)
+        {
+            try
+            {
+                var l = new TcpListener(IPAddress.Loopback, p);
+                l.ExclusiveAddressUse = true;
+                l.Start();
+                return l;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    static int FindHeadEnd(byte[] b, int len)
+    {
+        for (int i = 0; i + 3 < len; i++)
+            if (b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10) return i;
+        return -1;
+    }
+
+    static bool BridgeUrlAllowed(string url)
+    {
+        try
+        {
+            var u = new Uri(url);
+            if (u.Scheme != "https") return false;
+            string h = u.Host.ToLowerInvariant();
+            return h.EndsWith(".live.mmcdn.com");
+        }
+        catch { return false; }
+    }
+
+    static string JsonStr(string s)
+    {
+        if (s == null) return "null";
+        var sb = new StringBuilder("\"");
+        foreach (char ch in s)
+        {
+            if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
+            else if (ch < 32) sb.Append("\\u").Append(((int)ch).ToString("x4"));
+            else sb.Append(ch);
+        }
+        return sb.Append('"').ToString();
+    }
+
+    static void SendSimple(NetworkStream ns, string status, string ctype, byte[] body)
+    {
+        if (body == null) body = new byte[0];
+        string hdr = "HTTP/1.1 " + status + "\r\n" +
+                     (string.IsNullOrEmpty(ctype) ? "" : "Content-Type: " + ctype + "\r\n") +
+                     "Content-Length: " + body.Length + "\r\nCache-Control: no-store\r\n" +
+                     "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                     "Connection: close\r\n\r\n";
+        byte[] h = Encoding.ASCII.GetBytes(hdr);
+        ns.Write(h, 0, h.Length);
+        if (body.Length > 0) ns.Write(body, 0, body.Length);
+        ns.Flush();
+    }
+
+    // /bridge/hello, /bridge/next, /bridge/result/<id> (all need ?key=).
+    static void BridgeHandle(NetworkStream ns, string first, string head, byte[] extra)
+    {
+        string[] parts = first.Split(' ');
+        string method = parts.Length > 0 ? parts[0].ToUpperInvariant() : "";
+        string path = parts.Length > 1 ? parts[1] : "";
+        if (method == "OPTIONS") { SendSimple(ns, "204 No Content", null, null); return; }
+        Match km = Regex.Match(path, @"[?&]key=([a-f0-9]{32})(?:&|$)");
+        if (!km.Success || km.Groups[1].Value != BridgeKey)
+        {
+            SendSimple(ns, "403 Forbidden", "text/plain", Encoding.ASCII.GetBytes("wrong key"));
+            return;
+        }
+        if (path.StartsWith("/bridge/hello", StringComparison.Ordinal))
+        {
+            lock (BridgeLock) { BridgeLastPoll = DateTime.UtcNow; }
+            SendSimple(ns, "200 OK", "text/plain", Encoding.ASCII.GetBytes("gridplayer-bridge 1"));
+            return;
+        }
+        if (path.StartsWith("/bridge/next", StringComparison.Ordinal))
+        {
+            BridgeJob job = null;
+            lock (BridgeLock)
+            {
+                if (!BridgeSeen) { BridgeSeen = true; CbLog("bridge: Chrome connected"); }
+                if (BridgeGoneLogged) { BridgeGoneLogged = false; CbLog("bridge: Chrome reconnected"); }
+                BridgePollers++;
+                DateTime until = DateTime.UtcNow.AddSeconds(20);
+                try
+                {
+                    while (true)
+                    {
+                        BridgeLastPoll = DateTime.UtcNow;
+                        while (BridgeQueue.Count > 0)
+                        {
+                            BridgeJob j = BridgeQueue.Dequeue();
+                            if ((DateTime.UtcNow - j.Created).TotalSeconds > 12) continue;   // caller gave up
+                            job = j;
+                            BridgeInflight[j.Id] = j;
+                            break;
+                        }
+                        if (job != null) break;
+                        int left = (int)(until - DateTime.UtcNow).TotalMilliseconds;
+                        if (left <= 0) break;
+                        Monitor.Wait(BridgeLock, Math.Min(left, 5000));
+                    }
+                }
+                finally { BridgePollers--; BridgeLastPoll = DateTime.UtcNow; }
+            }
+            if (job == null) { SendSimple(ns, "204 No Content", null, null); return; }
+            string json = "{\"id\":" + job.Id + ",\"url\":" + JsonStr(job.Url) + ",\"range\":" + JsonStr(job.Range) + "}";
+            try { SendSimple(ns, "200 OK", "application/json", Encoding.UTF8.GetBytes(json)); }
+            catch
+            {
+                // poller vanished: put the job back
+                lock (BridgeLock) { BridgeInflight.Remove(job.Id); BridgeQueue.Enqueue(job); Monitor.PulseAll(BridgeLock); }
+            }
+            return;
+        }
+        Match rm = Regex.Match(path, @"^/bridge/result/(\d+)");
+        if (method == "POST" && rm.Success)
+        {
+            int id = int.Parse(rm.Groups[1].Value);
+            long len = 0;
+            string cl = RefHeader(head, "Content-Length");
+            if (!string.IsNullOrEmpty(cl)) long.TryParse(cl, out len);
+            if (len < 0 || len > 64L * 1024 * 1024) { SendSimple(ns, "413 Payload Too Large", null, null); return; }
+            var body = new byte[len];
+            int got = Math.Min(extra.Length, (int)len);
+            Buffer.BlockCopy(extra, 0, body, 0, got);
+            while (got < len)
+            {
+                int n = ns.Read(body, got, (int)len - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            BridgeJob job;
+            lock (BridgeLock)
+            {
+                BridgeLastPoll = DateTime.UtcNow;
+                if (BridgeInflight.TryGetValue(id, out job)) BridgeInflight.Remove(id);
+            }
+            if (job != null)
+            {
+                int st;
+                int.TryParse(RefHeader(head, "X-GP-Status") ?? "0", out st);
+                job.Status = st;
+                job.ContentType = RefHeader(head, "X-GP-Content-Type");
+                job.ContentRange = RefHeader(head, "X-GP-Content-Range");
+                job.FinalUrl = RefHeader(head, "X-GP-Url");
+                job.Error = RefHeader(head, "X-GP-Error");
+                if (got < len) { byte[] cut = new byte[got]; Buffer.BlockCopy(body, 0, cut, 0, got); body = cut; }
+                job.Body = body;
+                job.Done.Set();
+            }
+            SendSimple(ns, "204 No Content", null, null);
+            return;
+        }
+        SendSimple(ns, "404 Not Found", null, null);
+    }
+
+    // Ask Chrome to fetch `url`; null on timeout / no bridge.
+    static BridgeJob BridgeFetch(string url, string range, out string why)
+    {
+        why = null;
+        var job = new BridgeJob();
+        lock (BridgeLock)
+        {
+            bool alive = BridgePollers > 0 || (DateTime.UtcNow - BridgeLastPoll).TotalSeconds < 30;
+            if (BridgeSeen && !alive)
+            {
+                if (!BridgeGoneLogged) { BridgeGoneLogged = true; CbLog("bridge: Chrome is gone (no poll for 30 s); answering 503"); }
+                why = "bridge gone";
+                return null;
+            }
+            job.Id = BridgeNextId++;
+            job.Url = url;
+            job.Range = range;
+            job.Created = DateTime.UtcNow;
+            BridgeQueue.Enqueue(job);
+            Monitor.PulseAll(BridgeLock);
+        }
+        // Before Chrome has connected at all, give it a while (it is scanning ports).
+        int wait = BridgeSeen ? 12000 : 20000;
+        if (!job.Done.WaitOne(wait, false))
+        {
+            lock (BridgeLock) { BridgeInflight.Remove(job.Id); job.Created = DateTime.MinValue; }
+            why = BridgeSeen ? "timeout" : "Chrome never connected";
+            return null;
+        }
+        return job;
+    }
+
+    static int BridgeLogged;
+
+    // Serve one /cb/<n>/ request through the bridge.
+    static void BridgeServe(NetworkStream ns, string upstream, string range, bool isHead)
+    {
+        if (!BridgeUrlAllowed(upstream))
+        {
+            CbLog("bridge: refused non-CDN url " + CbRedact(upstream));
+            SendSimple(ns, "403 Forbidden", null, null);
+            return;
+        }
+        DateTime t0 = DateTime.UtcNow;
+        string why;
+        BridgeJob job = BridgeFetch(upstream, range, out why);
+        int ms = (int)(DateTime.UtcNow - t0).TotalMilliseconds;
+        if (job == null)
+        {
+            CbLog("bridge GET " + CbRedact(upstream) + " -> " + (why == "bridge gone" ? "503" : "504") + " (" + why + ", " + ms + " ms)");
+            SendSimple(ns, why == "bridge gone" ? "503 Service Unavailable" : "504 Gateway Timeout", null, null);
+            return;
+        }
+        bool isPlaylist = upstream.IndexOf(".m3u8", StringComparison.OrdinalIgnoreCase) >= 0;
+        int bytes = job.Body != null ? job.Body.Length : 0;
+        if (job.Status >= 400 || job.Status == 0 || isPlaylist || BridgeLogged < 10)
+        {
+            BridgeLogged++;
+            string snip = "";
+            if ((job.Status >= 400 || job.Status == 0) && bytes > 0)
+                snip = " body=[" + CbRedact(Encoding.UTF8.GetString(job.Body, 0, Math.Min(bytes, 100)).Replace("\n", " ")) + "]";
+            CbLog("bridge GET " + CbRedact(upstream) + (string.IsNullOrEmpty(range) ? "" : " range=" + range) +
+                  " -> " + job.Status + ", " + bytes + " bytes, " + ms + " ms" +
+                  (string.IsNullOrEmpty(job.Error) ? "" : " error=" + job.Error) + snip);
+        }
+        if (job.Status == 0) { SendSimple(ns, "502 Bad Gateway", null, null); return; }
+        if (isPlaylist && job.Status >= 200 && job.Status < 300)
+        {
+            string text = Encoding.UTF8.GetString(job.Body ?? new byte[0]);
+            string baseUrl = BridgeUrlAllowed(job.FinalUrl) ? job.FinalUrl : upstream;
+            byte[] pl = Encoding.UTF8.GetBytes(CbProxyRewrite(text, baseUrl));
+            SendSimple(ns, "200 OK", "application/vnd.apple.mpegurl", isHead ? null : pl);
+            return;
+        }
+        var oh = new StringBuilder();
+        oh.Append("HTTP/1.1 ").Append(job.Status).Append(job.Status == 206 ? " Partial Content" : job.Status < 300 ? " OK" : " Error").Append("\r\n");
+        if (!string.IsNullOrEmpty(job.ContentType)) oh.Append("Content-Type: ").Append(job.ContentType).Append("\r\n");
+        oh.Append("Content-Length: ").Append(bytes).Append("\r\n");
+        if (!string.IsNullOrEmpty(job.ContentRange)) oh.Append("Content-Range: ").Append(job.ContentRange).Append("\r\n");
+        oh.Append("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+        byte[] hb = Encoding.ASCII.GetBytes(oh.ToString());
+        ns.Write(hb, 0, hb.Length);
+        if (!isHead && bytes > 0) ns.Write(job.Body, 0, bytes);
+        ns.Flush();
+    }
+
+    // LL-HLS -> plain HLS for VLC: drop partial segments, preload hints,
+    // blocking-reload server control and rendition reports. Full segments and
+    // #EXT-X-MAP stay (their URIs are rewritten by the caller).
+    static string StripLlHls(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        var sb = new StringBuilder();
+        foreach (string line in text.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n'))
+        {
+            if (Regex.IsMatch(line, @"^#EXT-X-(PART|PART-INF|PRELOAD-HINT|SERVER-CONTROL|RENDITION-REPORT|SKIP)\b", RegexOptions.IgnoreCase))
+                continue;
+            sb.Append(line).Append('\n');
+        }
+        return sb.ToString().TrimEnd('\n') + "\n";
     }
 
     static bool HasFragParam(string url, string key)
@@ -781,6 +1125,7 @@ internal static class Program
     {
         if (string.IsNullOrEmpty(s)) return "";
         s = Regex.Replace(s, @"((?:token|session)(?:=|%3D))([^&#\s]{0,20})[^&#\s]*", "$1$2...", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"(gp_bridge=)([a-f0-9]{0,4})[a-f0-9]*", "$1$2...", RegexOptions.IgnoreCase);
         if (s.Length > 260) s = s.Substring(0, 260) + "...";
         return s;
     }
@@ -958,7 +1303,7 @@ internal static class Program
     static string RefHeader(string head, string name)
     {
         if (string.IsNullOrEmpty(head) || string.IsNullOrEmpty(name)) return null;
-        Match m = Regex.Match(head, @"^" + Regex.Escape(name) + @"\s*:\s*(.*?)\r?$",
+        Match m = Regex.Match(head, @"^" + Regex.Escape(name) + @"[ \t]*:[ \t]*([^\r\n]*)",
             RegexOptions.Multiline | RegexOptions.IgnoreCase);
         return m.Success ? m.Groups[1].Value.Trim() : null;
     }

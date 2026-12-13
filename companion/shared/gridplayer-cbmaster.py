@@ -359,6 +359,7 @@ def main():
         url, res = take_param(url, "gp_res")
         url, codecs = take_param(url, "gp_codecs")
         url, fps = take_param(url, "gp_fps")
+        url, _bridge = take_param(url, "gp_bridge")   # Chrome bridge: Windows helper only (1.9.7.0)
         url, src = split_source(url)
         slug = mmcdn_slug(url)
         if not slug and src:

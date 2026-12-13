@@ -1060,16 +1060,58 @@ async function cbFetchMasterOnce(masterUrl, diag, label) {
 
 // Fragment sent with the video chunklist; the helper builds the one-variant
 // master from it. Pure.
-function buildCbPairUrl(pair, room, diagText) {
+function buildCbPairUrl(pair, room, diagText, bridgeKey) {
   let url = pair.video;
   if (pair.audio) url = withGpParam(url, 'gp_audio', pair.audio);
   if (isCleanHttpUrl(room)) url = withGpParam(url, 'gp_source', room);
   if (diagText) url = withGpParam(url, 'gp_diag', diagText);
+  if (bridgeKey && /^[a-f0-9]{32}$/.test(bridgeKey)) url = withGpParam(url, 'gp_bridge', bridgeKey);
   if (pair.bandwidth) url = withGpParam(url, 'gp_bw', pair.bandwidth);
   if (pair.resolution && /^\d{2,5}x\d{2,5}$/.test(pair.resolution)) url = withGpParam(url, 'gp_res', pair.resolution);
   if (pair.codecs && /^[A-Za-z0-9.,]{3,80}$/.test(pair.codecs)) url = withGpParam(url, 'gp_codecs', pair.codecs);
   if (pair.frameRate && /^\d{1,3}(\.\d{1,3})?$/.test(pair.frameRate)) url = withGpParam(url, 'gp_fps', pair.frameRate);
   return url;
+}
+
+// ---- 1.11.15: "Chrome as fetcher" bridge (see offscreen.js) ----
+// The CDN only answers Chrome itself, so the helper asks Chrome to fetch the
+// chunklists and segments. An offscreen document (it is not shut down like
+// the service worker) long-polls the helper on 127.0.0.1:47811-47830; the
+// random key in #gp_bridge= ties it to the helper instance just launched.
+function cbNewBridgeKey() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function cbEnsureOffscreen() {
+  if (!chrome.offscreen || !chrome.offscreen.createDocument) return false;
+  try {
+    if (chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) return true;
+  } catch (e) { /* older Chrome: just try to create */ }
+  try {
+    await chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['WORKERS'],
+      justification: 'Fetches live stream parts for the local GridPlayer helper'
+    });
+    return true;
+  } catch (e) {
+    return /single offscreen|only a single|already/i.test(String(e && e.message || e));
+  }
+}
+
+// Start a bridge for `key`. Returns a short diag string.
+async function cbStartBridge(key) {
+  if (!(await cbEnsureOffscreen())) return 'bridge unavailable (no offscreen document)';
+  for (let i = 0; i < 10; i++) {
+    try {
+      const r = await chrome.runtime.sendMessage({ type: 'gp-bridge-add', target: 'offscreen', key });
+      if (r && r.ok) return 'bridge started';
+    } catch (e) { /* offscreen page still loading */ }
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  return 'bridge: offscreen document did not answer';
 }
 
 // Short summary for gp_diag / cbDiag. No URLs, no tokens.
@@ -1575,7 +1617,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     // Master fetched in Chrome: video + audio chunklists go to the helper,
     // which builds the one-variant master on loopback.
     cbOutcome = 'chunklist pair' + (up.cbPair.audio ? ' +audio' : ' video only');
-    const pairUrl = buildCbPairUrl(up.cbPair, up.cbRoom, cbDiagText(up.cbDiag, cbOutcome));
+    // Chrome fetches the parts for the helper (the CDN refuses other clients).
+    const bridgeKey = cbNewBridgeKey();
+    up.cbDiag = up.cbDiag || [];
+    up.cbDiag.push(await cbStartBridge(bridgeKey));
+    const pairUrl = buildCbPairUrl(up.cbPair, up.cbRoom, cbDiagText(up.cbDiag, cbOutcome), bridgeKey);
     decided = chooseOpenRoute(pairUrl, {});
   } else {
     decided = chooseOpenRoute(target, {

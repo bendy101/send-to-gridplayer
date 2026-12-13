@@ -471,7 +471,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.14');
+  assert.strictEqual(man.version, '1.11.15');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -606,7 +606,7 @@ console.log('all route tests passed');
   const csPath = cands.find((p) => fs3.existsSync(p));
   assert.ok(csPath, 'GridPlayerOpen.cs not found');
   const cs = fs3.readFileSync(csPath, 'utf8');
-  assert.ok(cs.includes('AssemblyVersion("1.9.6.0")') && cs.includes('AssemblyFileVersion("1.9.6.0")'));
+  assert.ok(cs.includes('AssemblyVersion("1.9.7.0")') && cs.includes('AssemblyFileVersion("1.9.7.0")'));
   const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
   assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
   // always on (only an explicit "0" disables it) and never needs the env var
@@ -874,3 +874,97 @@ console.log('all route tests passed');
   cp5.spawnSync('pkill', ['-f', 'gridplayer-cbmaster']);
   console.log('helper 1.9.6.0 proxy / no room-page fallback tests passed');
 }
+
+// ---------- 1.11.15 / helper 1.9.7.0: "Chrome as fetcher" bridge ----------
+{
+  const fs6 = require('fs'), path6 = require('path');
+  const man = JSON.parse(fs6.readFileSync(path6.join(root, 'manifest.json'), 'utf8'));
+  assert.ok(man.permissions.includes('offscreen'));
+  const offSrc = fs6.readFileSync(path6.join(root, 'offscreen.js'), 'utf8');
+  assert.ok(fs6.readFileSync(path6.join(root, 'offscreen.html'), 'utf8').includes('offscreen.js'));
+  // background wiring
+  assert.ok(bg.includes("url: 'offscreen.html'") && bg.includes("type: 'gp-bridge-add', target: 'offscreen', key"));
+  assert.ok(bg.includes('buildCbPairUrl(up.cbPair, up.cbRoom, cbDiagText(up.cbDiag, cbOutcome), bridgeKey)'));
+  const g = { encodeURIComponent, URL, crypto: require('crypto').webcrypto, Uint8Array, Array };
+  vm.createContext(g);
+  vm.runInContext("const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
+    ['isCleanHttpUrl', 'withGpParam', 'buildCbPairUrl', 'cbNewBridgeKey'].map(extractFn).join('\n'), g);
+  const key = g.cbNewBridgeKey();
+  assert.ok(/^[a-f0-9]{32}$/.test(key));
+  const pairUrl = g.buildCbPairUrl({ video: 'https://e.live.mmcdn.com/x/chunklist_3_video_1_llhls.m3u8?session=S', audio: null, bandwidth: 5 }, 'https://chaturbate.com/r/', 'd', key);
+  assert.ok(pairUrl.includes('&gp_bridge=' + key));
+  assert.ok(!g.buildCbPairUrl({ video: 'https://e.live.mmcdn.com/x/v.m3u8' }, null, null, 'nothex').includes('gp_bridge'));
+  // helper source
+  const csPath = [path6.join(root, 'local', 'GridPlayerOpen.cs'), path6.join(root, 'companion', 'windows', 'GridPlayerOpen.cs')].find((p) => fs6.existsSync(p));
+  const cs = fs6.readFileSync(csPath, 'utf8');
+  for (const n of ['static void BridgeHandle', 'static void BridgeServe', 'static string StripLlHls', 'BridgePortFirst = 47811',
+    'BridgePortLast = 47830', '/bridge/next', '/bridge/result/', 'h.EndsWith(".live.mmcdn.com")', 'TakeFragParam(ref cbUrl, "gp_bridge")',
+    '"bridge GET "', 'bridge gone']) assert.ok(cs.includes(n), n);
+  assert.ok(/PART\|PART-INF\|PRELOAD-HINT\|SERVER-CONTROL\|RENDITION-REPORT/.test(cs));
+
+  // offscreen.js with mocked fetch: finds the helper's port, takes a job, fetches it with
+  // credentials omit / no-store, posts status + bytes back; refuses non-CDN urls.
+  (async () => {
+    const KEY = 'c'.repeat(32);
+    const PORT = 47813;
+    const posts = [];
+    const cdnCalls = [];
+    let served = 0;
+    const jobs = [
+      { id: 1, url: 'https://edge30-waw.live.mmcdn.com/v1/x/chunklist_3_video_1_llhls.m3u8?session=S', range: null },
+      { id: 2, url: 'https://edge30-waw.live.mmcdn.com/v1/x/seg_3_100.m4s?session=S', range: 'bytes=0-99' },
+      { id: 3, url: 'https://evil.example/steal', range: null }
+    ];
+    const resp = (status, body, headers) => ({
+      status, ok: status >= 200 && status < 300, url: '',
+      headers: { get: (h) => (headers || {})[h.toLowerCase()] || null },
+      json: async () => JSON.parse(body), arrayBuffer: async () => new TextEncoder().encode(body || '').buffer
+    });
+    const ctx = { URL, AbortController, setTimeout, clearTimeout, Promise, TextEncoder, ArrayBuffer, String, JSON, Map, Date,
+      chrome: undefined,
+      fetch: async (url, opts) => {
+        url = String(url);
+        let m = /^http:\/\/127\.0\.0\.1:(\d+)\/bridge\/(hello|next|result\/(\d+))\?key=([a-f0-9]+)$/.exec(url);
+        if (m) {
+          if (+m[1] !== PORT) throw new TypeError('Failed to fetch');   // connection refused
+          if (m[4] !== KEY) return resp(403, 'wrong key');
+          if (m[2] === 'hello') return resp(200, 'gridplayer-bridge 1');
+          if (m[2] === 'next') {
+            if (served < jobs.length) return resp(200, JSON.stringify(jobs[served++]));
+            await new Promise((r) => setTimeout(r, 20));
+            return resp(204, '');
+          }
+          posts.push({ id: +m[3], headers: opts.headers, bytes: opts.body.byteLength });
+          return resp(204, '');
+        }
+        cdnCalls.push({ url, opts });
+        return resp(url.includes('.m3u8') ? 200 : 206, url.includes('.m3u8') ? '#EXTM3U\n' : 'x'.repeat(100),
+          { 'content-type': url.includes('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp4', 'content-range': url.includes('.m3u8') ? '' : 'bytes 0-99/1000' });
+      }
+    };
+    vm.createContext(ctx);
+    vm.runInContext(offSrc + '\nthis.gpBridgeAdd = gpBridgeAdd; this.gpBridges = gpBridges; this.gpBridgeUrlAllowed = gpBridgeUrlAllowed;', ctx);
+    assert.ok(ctx.gpBridgeUrlAllowed('https://edge30-waw.live.mmcdn.com/a.m4s'));
+    assert.ok(!ctx.gpBridgeUrlAllowed('http://edge30-waw.live.mmcdn.com/a.m4s'));
+    assert.ok(!ctx.gpBridgeUrlAllowed('https://live.mmcdn.com.evil.example/a'));
+    assert.strictEqual(await ctx.gpBridgeAdd('nothex'), false);
+    assert.strictEqual(await ctx.gpBridgeAdd(KEY), true);
+    assert.strictEqual(ctx.gpBridges.get(KEY).port, PORT);
+    const t0 = Date.now();
+    while (posts.length < 3 && Date.now() - t0 < 3000) await new Promise((r) => setTimeout(r, 20));
+    ctx.gpBridges.delete(KEY);   // stop workers
+    assert.strictEqual(posts.length, 3, JSON.stringify(posts));
+    const byId = (id) => posts.find((p) => p.id === id);
+    assert.strictEqual(byId(1).headers['X-GP-Status'], '200');
+    assert.strictEqual(byId(1).headers['X-GP-Content-Type'], 'application/vnd.apple.mpegurl');
+    assert.strictEqual(byId(2).headers['X-GP-Status'], '206');
+    assert.strictEqual(byId(2).headers['X-GP-Content-Range'], 'bytes 0-99/1000');
+    assert.strictEqual(byId(2).bytes, 100);
+    assert.strictEqual(byId(3).headers['X-GP-Status'], '403');   // non-CDN url refused, never fetched
+    assert.strictEqual(cdnCalls.length, 2);
+    for (const c of cdnCalls) { assert.strictEqual(c.opts.credentials, 'omit'); assert.strictEqual(c.opts.cache, 'no-store'); }
+    assert.strictEqual(cdnCalls.find((c) => c.url.includes('seg_3')).opts.headers.Range, 'bytes=0-99');
+    console.log('Chrome bridge 1.11.15 (offscreen, mocked) tests passed');
+  })().catch((e) => { console.error(e); process.exit(1); });
+}
+
