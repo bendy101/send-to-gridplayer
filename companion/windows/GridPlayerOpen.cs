@@ -18,8 +18,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Launches GridPlayer with a media URL")]
 [assembly: AssemblyCompany("Benedict Harris")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Benedict Harris")]
-[assembly: AssemblyVersion("1.9.8.0")]
-[assembly: AssemblyFileVersion("1.9.8.0")]
+[assembly: AssemblyVersion("1.9.9.0")]
+[assembly: AssemblyFileVersion("1.9.9.0")]
 
 internal static class Program
 {
@@ -116,10 +116,12 @@ internal static class Program
         string cbDiag = TakeFragParam(ref url, "gp_diag");
         CbLogIncoming(url, cbDiag);
 
-        if (!dryRun && IsChaturbateRoomUrl(url))
+        // 1.9.9.0: Chaturbate room pages play in GridPlayer's own yt-dlp again.
+        // With the extension's special mode off, the room page is passed on to
+        // GridPlayer unchanged (as before helper 1.9.6.0) instead of being dropped.
+        if (IsChaturbateRoomUrl(url))
         {
-            CbLog("room page received, nothing launched (room pages do not play in GridPlayer): " + CbRedact(url));
-            return 1;
+            CbLog("room page received, passing to GridPlayer: " + CbRedact(url));
         }
 
         string target = url;

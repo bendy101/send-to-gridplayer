@@ -472,7 +472,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.18');
+  assert.strictEqual(man.version, '1.11.19');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -607,7 +607,7 @@ console.log('all route tests passed');
   const csPath = cands.find((p) => fs3.existsSync(p));
   assert.ok(csPath, 'GridPlayerOpen.cs not found');
   const cs = fs3.readFileSync(csPath, 'utf8');
-  assert.ok(cs.includes('AssemblyVersion("1.9.8.0")') && cs.includes('AssemblyFileVersion("1.9.8.0")'));
+  assert.ok(cs.includes('AssemblyVersion("1.9.9.0")') && cs.includes('AssemblyFileVersion("1.9.9.0")'));
   const code = cs.replace(/@"(?:[^"]|"")*"/g, '""').replace(/"(?:[^"\\\n]|\\.)*"/g, '""').replace(/\/\/.*$/gm, '');
   assert.ok(!/\$@?""/.test(code) && !/[\w)\]]\?\.[A-Za-z_]/.test(code) && !/\bnameof\s*\(/.test(code));
   // always on (only an explicit "0" disables it) and never needs the env var
@@ -859,10 +859,11 @@ console.log('all route tests passed');
   const tmp = fs5.mkdtempSync(path5.join(os.tmpdir(), 'cbtest-'));
   const env = Object.assign({}, process.env, { TMPDIR: tmp });
   const run = (a) => cp5.spawnSync('python3', [pyPath, a], { encoding: 'utf8', env });
+  // helper 1.9.9.0: room pages play in GridPlayer again -> passed on unchanged
   let r = run('https://chaturbate.com/room_a/');
-  assert.strictEqual(r.status, 3); assert.strictEqual(r.stdout.trim(), '');
+  assert.strictEqual(r.status, 0); assert.strictEqual(r.stdout.trim(), 'https://chaturbate.com/room_a/');
   r = run('https://chaturbate.com/room_a/#gp_diag=x');
-  assert.strictEqual(r.status, 3); assert.strictEqual(r.stdout.trim(), '');
+  assert.strictEqual(r.status, 0); assert.strictEqual(r.stdout.trim(), 'https://chaturbate.com/room_a/');
   // pair: served master points at loopback /cb/ paths
   const V = 'https://e.live.mmcdn.com/v1/edge/streams/origin.bob.01M9QNVM487T8598R7F1GXTSK0/chunklist_4_video_1_llhls.m3u8?session=S';
   const A = V.replace('video', 'audio');

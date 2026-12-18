@@ -29,7 +29,7 @@ function extractConst(name) {
   return m[0];
 }
 
-assert.strictEqual(man.version, '1.11.18');
+assert.strictEqual(man.version, '1.11.19');
 assert.strictEqual(man.options_ui.page, 'options.html');
 assert.strictEqual(man.options_ui.open_in_tab, true);
 assert.ok(/const CB_SPECIAL_MODE = false;/.test(bg), 'hard-coded flag default off');

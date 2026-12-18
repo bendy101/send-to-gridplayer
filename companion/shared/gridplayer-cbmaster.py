@@ -381,8 +381,10 @@ def main():
     url, src = split_source(raw)
     if not (url.startswith("http") and ".m3u8" in url.lower() and re.search(r"[?&]token=", url, re.I)):
         if kind == "room page":
-            cb_log("room page received, nothing launched (room pages do not play in GridPlayer)")
-            return 3
+            # Room pages play in GridPlayer's own yt-dlp again: pass on (without gp_diag).
+            cb_log("room page received, passing to GridPlayer")
+            print(raw, flush=True)
+            return 0
         if diag:
             print(raw, flush=True)   # other URLs that only carried gp_diag: pass on without it
             return 0
