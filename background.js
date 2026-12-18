@@ -291,6 +291,62 @@ function urlFromSelection(text) {
   return null;
 }
 
+// ---------- X / Twitter: native yt-dlp, but missing from the site table ----------
+// The generated table's host index has no x.com / twitter.com key (the
+// pattern uses (?:twitter|x)\.com), so tweet URLs were not recognised as
+// yt-dlp pages and a sniffed video.twimg.com segment (.m4s) was sent.
+// Tweet status URLs are treated as yt-dlp pass-through: plain page URL.
+const X_HOST = /^(?:[a-z0-9-]+\.)?(?:x|twitter)\.com$/i;
+
+function isXHostUrl(url) {
+  if (!isHttpUrl(url)) return false;
+  try { return X_HOST.test(new URL(url).hostname); } catch (e) { return false; }
+}
+
+// Any X/Twitter status URL -> "https://x.com/<user>/status/<id>" (drops
+// /video/N, /photo/N, /analytics, query, hash). Null if not a status URL.
+function xStatusUrl(url) {
+  if (!isXHostUrl(url)) return null;
+  let u;
+  try { u = new URL(url); } catch (e) { return null; }
+  const m = /^\/(?:(i\/web|i)|([A-Za-z0-9_]{1,20}))\/status(?:es)?\/(\d+)(?:\/|$)/.exec(u.pathname);
+  if (!m) return null;
+  const user = m[2] || 'i';
+  if (/^(?:home|explore|search|notifications|messages|settings|compose|hashtag)$/i.test(user)) return null;
+  return 'https://x.com/' + user + '/status/' + m[3];
+}
+
+function isXTab(parts) {
+  return isXHostUrl(parts.tabUrl) || isXHostUrl(parts.pageUrl) || isXHostUrl(parts.frameUrl);
+}
+
+// Link the user explicitly right-clicked that leads off X (an external
+// site linked in a tweet): keep the normal link behaviour for it.
+function isXExternalLink(url) {
+  if (!isHttpUrl(url) || isXHostUrl(url)) return false;
+  try { return !/(^|\.)t\.co$/i.test(new URL(url).hostname); } catch (e) { return false; }
+}
+
+// On an X/Twitter tab: the tweet status link under/nearest the cursor
+// (content.js), else a clicked status link, else the tab's own status
+// page, else the tab URL. Never a sniffed twimg segment. Null = not an X
+// tab, or an explicit external link / selection (leave normal logic).
+function xTargetForClick(parts) {
+  if (!isXTab(parts)) return null;
+  if (parts.hadSelection && parts.selectionUrl) return null;
+  if (isXExternalLink(parts.chromeLink)) return null;
+  const st = xStatusUrl(parts.tweetStatus) ||
+    xStatusUrl(parts.chromeLink) ||
+    xStatusUrl(parts.csLink) ||
+    xStatusUrl(parts.tabUrl) ||
+    xStatusUrl(parts.pageUrl) ||
+    xStatusUrl(parts.frameUrl);
+  if (st) return { url: st, onPage: true, resolvable: true, noUrlInSelection: !!parts.hadSelection };
+  const tab = parts.tabUrl || parts.pageUrl || null;
+  if (isXHostUrl(tab)) return { url: tab, siteOnly: true, noUrlInSelection: !!parts.hadSelection };
+  return null;
+}
+
 // The top-level yt-dlp/Streamlink watch or room page, if we are on one.
 // tabUrl first: a subframe click may report an /embed/ pageUrl that the
 // site table does not list, while the tab is still the supported watch URL.
@@ -352,6 +408,7 @@ function isYtdlpPassThrough(url) {
   if (!isHttpUrl(url)) return false;
   if (chaturbateRoomFromUrl(url) || stripchatRoomFromUrl(url)) return true;
   if (isChaturbateFamilyUrl(url) || isStripchatFamilyUrl(url)) return false;
+  if (xStatusUrl(url)) return true;   // X/Twitter tweets (not indexed by the table)
   ensureYtdlpSites();
   try {
     return typeof isYtdlpSupportedUrl === 'function' && isYtdlpSupportedUrl(url);
@@ -686,8 +743,21 @@ async function resolveTarget(info, tab) {
     frameUrl,
     srcUrl: info.srcUrl || null,
     mediaSrc: isHttpUrl(cs.mediaSrc) ? cs.mediaSrc : null,
-    tabUrl: tab.url || null
+    tabUrl: tab.url || null,
+    tweetStatus: isHttpUrl(cs.tweetStatus) ? cs.tweetStatus : null
   };
+
+  // X/Twitter: always the tweet's status page (plain URL for yt-dlp).
+  const xDecided = xTargetForClick(parts);
+  if (xDecided) return xDecided;
+
+  // 1.11.18: Chaturbate special mode off -> plain room URL (cursor room link,
+  // else the room page). Decided before sniffing, so a sniffed mmcdn stream
+  // never wins over the room URL.
+  if (!(await cbSpecialEnabled())) {
+    const cbDecided = cbPlainRoomForClick(parts);
+    if (cbDecided) return cbDecided;
+  }
 
   // Cheap paths: no need to sniff or fetch play.php if an earlier rule already won.
   let decided = resolveTargetFromParts(parts);
@@ -803,6 +873,89 @@ function notify(tabId, message, title) {
       void chrome.runtime.lastError;
     });
   } catch (e) { /* notifications unavailable */ }
+}
+
+// ---------- 1.11.18: Chaturbate special mode (room lookup + master + bridge) ----------
+// Normal Chaturbate room links play in GridPlayer's own yt-dlp again, so the
+// special system (look the room up in Chrome, fetch the token master once,
+// pass #gp_master=/#gp_bridge= to the helper, Chrome bridge in offscreen.js)
+// is OFF by default. The code stays in place. Effective value:
+//   the stored setting "cbSpecialMode" (options page) if set, else CB_SPECIAL_MODE.
+// Changes apply immediately (storage.onChanged), no extension reload needed.
+const CB_SPECIAL_MODE = false;
+let cbSpecialMode = CB_SPECIAL_MODE;
+let cbSpecialLoaded = null;
+
+async function loadCbSpecialSetting() {
+  for (const name of ['sync', 'local']) {
+    const s = storageArea(name);
+    if (!s) continue;
+    try {
+      const o = await s.get('cbSpecialMode');
+      if ('cbSpecialMode' in o) return o.cbSpecialMode === true;
+    } catch (e) { /* try next */ }
+  }
+  return CB_SPECIAL_MODE;
+}
+
+function ensureCbSpecialLoaded() {
+  if (!cbSpecialLoaded) cbSpecialLoaded = loadCbSpecialSetting().then((v) => { cbSpecialMode = v; });
+  return cbSpecialLoaded;
+}
+
+async function cbSpecialEnabled() {
+  await ensureCbSpecialLoaded();
+  return cbSpecialMode;
+}
+
+// Offscreen bridge document left over from special mode: close it so nothing
+// keeps polling the helper while special mode is off.
+async function cbCloseOffscreenIfIdle() {
+  try {
+    if (chrome.offscreen && chrome.offscreen.hasDocument && chrome.offscreen.closeDocument &&
+        await chrome.offscreen.hasDocument()) {
+      await chrome.offscreen.closeDocument();
+    }
+  } catch (e) { /* none open */ }
+}
+
+try {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (!changes || !changes.cbSpecialMode) return;
+    if (areaName !== 'sync' && areaName !== 'local') return;
+    const c = changes.cbSpecialMode;
+    const apply = (v) => {
+      cbSpecialMode = v;
+      cbSpecialLoaded = Promise.resolve(v);
+      if (!v) cbCloseOffscreenIfIdle();
+    };
+    if (areaName === 'local') {
+      const sy = storageArea('sync');
+      if (sy) {
+        sy.get('cbSpecialMode').then((o) => {
+          if (!('cbSpecialMode' in o)) apply(c.newValue === true);
+        }).catch(() => apply(c.newValue === true));
+        return;
+      }
+    }
+    apply(c.newValue === true);
+  });
+} catch (e) { /* storage events unavailable */ }
+
+// Special mode off: pick the Chaturbate room to send as a plain room URL.
+// 1. the room link under the cursor (thumbnail on a listing),
+// 2. otherwise the tab/page URL if it is a room page.
+// Returns { url: 'https://chaturbate.com/<room>/', ... } or null (not a
+// Chaturbate room click: normal logic). Pure.
+function cbPlainRoomForClick(parts) {
+  parts = parts || {};
+  if (parts.hadSelection && parts.selectionUrl) return null;
+  const room = (u) => { const s = u ? chaturbateRoomFromUrl(u) : null; return s ? canonicalChaturbateRoomUrl(s) : null; };
+  let hit = room(parts.chromeLink);
+  if (!hit && !parts.bigPlayer) hit = room(parts.csLink);
+  if (!hit) hit = room(parts.tabUrl) || room(parts.pageUrl) || room(parts.frameUrl);
+  if (!hit) return null;
+  return { url: hit, onPage: true, resolvable: true, noUrlInSelection: !!parts.hadSelection };
 }
 
 // ---------- site resolvers (chaturbate family) ----------
@@ -1110,6 +1263,7 @@ function cbNewBridgeKey() {
 }
 
 async function cbEnsureOffscreen() {
+  if (!(await cbSpecialEnabled())) return false;
   if (!chrome.offscreen || !chrome.offscreen.createDocument) return false;
   try {
     if (chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) return true;
@@ -1128,6 +1282,7 @@ async function cbEnsureOffscreen() {
 
 // Start a bridge for `key`. Returns a short diag string.
 async function cbStartBridge(key) {
+  if (!(await cbSpecialEnabled())) return 'bridge: Chaturbate special mode off';
   if (!(await cbEnsureOffscreen())) return 'bridge unavailable (no offscreen document)';
   for (let i = 0; i < 10; i++) {
     try {
@@ -1182,6 +1337,10 @@ async function resolveChaturbateRoomViaAjax(slug) {
 
 async function resolveSite(url, tab) {
   const slug = chaturbateRoomFromUrl(url);
+  if (slug && !(await cbSpecialEnabled())) {
+    // 1.11.18: special mode off -> plain room page, like any yt-dlp site.
+    return { url: canonicalChaturbateRoomUrl(slug) };
+  }
   if (slug) {
     const room = canonicalChaturbateRoomUrl(slug);
     const diag = [];

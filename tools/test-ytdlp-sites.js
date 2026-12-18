@@ -45,6 +45,7 @@ vm.runInNewContext(
   extractConst('SC_HOST') + extractConst('SC_NOT_ROOMS') +
   extractFn('chaturbateRoomFromUrl') + extractFn('stripchatRoomFromUrl') +
   extractFn('isChaturbateFamilyUrl') + extractFn('isStripchatFamilyUrl') +
+  extractConst('X_HOST') + extractFn('isXHostUrl') + extractFn('xStatusUrl') +
   extractFn('isYtdlpPassThrough'),
   policyCtx
 );

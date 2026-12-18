@@ -4,22 +4,55 @@
   <meta charset="utf-8">
   <title>Send to GridPlayer options</title>
   <style>
-    :root { color-scheme: light dark; }
-    body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; min-width: 380px; }
-    label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
-    input { margin-top: 3px; }
-    .note { margin: 6px 0 0 24px; opacity: 0.75; }
-    #status { margin: 10px 0 0 24px; min-height: 1.2em; color: #2e7d32; }
-    @media (prefers-color-scheme: dark) { #status { color: #81c784; } }
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff; --fg: #1f1f1f; --muted: #5f6368; --card: #f6f7f8; --border: #dadce0; --ok: #2e7d32;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #1e1e1e; --fg: #e8eaed; --muted: #9aa0a6; --card: #2a2a2a; --border: #3c4043; --ok: #81c784; }
+    }
+    body { font: 14px/1.45 system-ui, sans-serif; margin: 0; background: var(--bg); color: var(--fg); }
+    main { max-width: 640px; margin: 0 auto; padding: 24px 20px 40px; }
+    h1 { font-size: 20px; margin: 0 0 18px; }
+    .setting { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 0 0 12px; }
+    label { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+    label span.title { font-weight: 600; }
+    input[type="checkbox"] { margin-top: 3px; width: 16px; height: 16px; flex: none; }
+    .note { margin: 6px 0 0 26px; color: var(--muted); }
+    #status { min-height: 1.2em; margin: 4px 0 0; color: var(--ok); }
+    #status.error { color: #d93025; }
   </style>
 </head>
 <body>
-  <label>
-    <input type="checkbox" id="autoRedirectSource">
-    <span>Automatically redirect extension stream links to their source page</span>
-  </label>
-  <p class="note">When unchecked, you can still use the right-click <b>Open Source Page</b> menu.</p>
-  <p id="status" role="status" aria-live="polite"></p>
-  <script src="options.js"></script>
+  <main>
+    <h1>Send to GridPlayer options</h1>
+
+    <div class="setting">
+      <label>
+        <input type="checkbox" id="autoRedirectSource">
+        <span class="title">Automatically redirect extension stream links to their source page</span>
+      </label>
+      <p class="note">When a tab opens one of this extension's stream links, go straight to the page the stream came from. When unchecked, you can still use the right-click <b>Open Source Page</b> menu. Default: on.</p>
+    </div>
+
+    <div class="setting">
+      <label>
+        <input type="checkbox" id="resolveViaTab">
+        <span class="title">Look for a stream in a hidden background tab</span>
+      </label>
+      <p class="note">For links to pages that GridPlayer does not support itself, briefly open the page in a hidden tab to find its video stream. When off, such links are sent as they are. Default: on.</p>
+    </div>
+
+    <div class="setting">
+      <label>
+        <input type="checkbox" id="cbSpecialMode">
+        <span class="title">Chaturbate special mode (room lookup, master playlist and Chrome bridge)</span>
+      </label>
+      <p class="note">Off: Chaturbate rooms are sent as the plain room link, like other sites GridPlayer handles itself. On: use the older special system that looks up the room's stream in Chrome and passes it through the local helper. Default: off.</p>
+    </div>
+
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script src="options.js"><\/script>
 </body>
 </html>

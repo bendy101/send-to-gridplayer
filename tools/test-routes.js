@@ -49,6 +49,7 @@ vm.runInNewContext(
   extractFn('isTokenUrl') + extractFn('isMmcdnHost') + extractFn('mmcdnSlug') +
   extractFn('chaturbateRoomFromUrl') + extractFn('stripchatRoomFromUrl') +
   extractFn('isChaturbateFamilyUrl') + extractFn('isStripchatFamilyUrl') +
+  extractConst('X_HOST') + extractFn('isXHostUrl') + extractFn('xStatusUrl') +
   extractFn('isYtdlpPassThrough') + extractFn('ytdlpContextPage') +
   extractFn('isUsablePageLink') +
   extractFn('sameDocument') + extractFn('originReferer') +
@@ -471,7 +472,7 @@ console.log('all route tests passed');
   assert.ok(/let autoRedirectSource = true;/.test(bg));
   const root2 = path.resolve(__dirname, '..');
   const man = JSON.parse(fs2.readFileSync(path2.join(root2, 'manifest.json'), 'utf8'));
-  assert.strictEqual(man.version, '1.11.16');
+  assert.strictEqual(man.version, '1.11.18');
   assert.strictEqual(man.options_ui.page, 'options.html');
   assert.ok(!man.action.default_popup);
   assert.ok(man.permissions.includes('storage'));
@@ -487,10 +488,10 @@ console.log('all route tests passed');
     decodeURIComponent, encodeURIComponent };
   vm.createContext(k);
   vm.runInContext(
-    ['CB_HOST', 'CB_NOT_ROOMS', 'SC_HOST', 'SC_NOT_ROOMS'].map(extractConst).join('') +
+    ['CB_HOST', 'CB_NOT_ROOMS', 'SC_HOST', 'SC_NOT_ROOMS', 'X_HOST'].map(extractConst).join('') +
     ['pathOf', 'typeFromUrl', 'looksLikeStream', 'isHttpUrl', 'sameDocument',
      'chaturbateRoomFromUrl', 'stripchatRoomFromUrl', 'isChaturbateFamilyUrl', 'isStripchatFamilyUrl',
-     'isTokenUrl', 'isMmcdnHost', 'mmcdnSlug', 'isYtdlpPassThrough', 'ytdlpContextPage',
+     'isTokenUrl', 'isMmcdnHost', 'mmcdnSlug', 'isXHostUrl', 'xStatusUrl', 'isYtdlpPassThrough', 'ytdlpContextPage',
      'isUsablePageLink', 'resolveTargetFromParts', 'withCursorLink', 'isCleanHttpUrl',
      'stripGpSource', 'withGpSource', 'sourcePageForTarget'].map(extractFn).join('\n'), k);
 
@@ -772,6 +773,8 @@ console.log('all route tests passed');
       vm.runInContext(
         "const isHttpUrl = (u) => !!u && /^https?:/i.test(u);\n" +
         "const CB_HOST = /(^|\\.)(chaturbate\\.(com|eu|global)|uncams\\.com)$/i;\n" +
+        // these cases exercise the special system, i.e. cbSpecialMode on
+        "async function cbSpecialEnabled() { return true; }\n" +
         extractConst('CB_OFFLINE') + '\n' + extractConst('CB_NOT_ROOMS') + '\n' +
         ['isChaturbateFamilyUrl', 'cbFetchStreamInPage', 'cbPickStream', 'cbFetchStreamFromWorker', 'cbFmtTries',
          'resolveChaturbateStream', 'cbParseMaster', 'cbAbsoluteMaster', 'cbFetchMasterOnce', 'chaturbateRoomFromUrl',

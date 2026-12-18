@@ -128,6 +128,99 @@ function findBestLink(el, x, y) {
   return null;
 }
 
+// ---------- X / Twitter: the tweet under the right-click ----------
+// X is a native yt-dlp site, but the generated site table does not index
+// x.com / twitter.com, so the background treats tweet status URLs as
+// pass-through itself. It needs the status link of the tweet under the
+// cursor (timeline, thread, replies), reported here as tweetStatus.
+const X_HOST = /^(?:[a-z0-9-]+\.)?(?:x|twitter)\.com$/i;
+
+function isXPage() {
+  try { return X_HOST.test(location.hostname); } catch (e) { return false; }
+}
+
+// "/user/status/123", ".../status/123/video/1", "/i/status/123", with or
+// without origin -> "https://x.com/user/status/123". Null if not a status.
+function xStatusFromHref(href) {
+  if (!href) return null;
+  let u;
+  try { u = new URL(String(href), location.href); } catch (e) { return null; }
+  if (!/^https?:$/.test(u.protocol) || !X_HOST.test(u.hostname)) return null;
+  const m = /^\/(?:(i\/web|i)|([A-Za-z0-9_]{1,20}))\/status(?:es)?\/(\d+)(?:\/|$)/.exec(u.pathname);
+  if (!m) return null;
+  const user = m[2] || 'i';
+  if (/^(?:home|explore|search|notifications|messages|settings|compose|hashtag)$/i.test(user)) return null;
+  return 'https://x.com/' + user + '/status/' + m[3];
+}
+
+// The post container: classic X uses article[data-testid="tweet"], the
+// newer web UI uses <article> and [role="article"][data-href].
+const X_TWEET_SEL = 'article, [data-testid="tweet"], [role="article"]';
+
+function xTweetContainer(el) {
+  let node = el;
+  while (node && node !== document) {
+    if (node.nodeType === 1 && node.matches) {
+      try { if (node.matches(X_TWEET_SEL)) return node; } catch (e) { /* keep */ }
+    }
+    node = composedParent(node);
+  }
+  return null;
+}
+
+function xStatusOfTweet(box) {
+  if (!box) return null;
+  // Status links that belong to this post, not to a quoted/embedded post.
+  const own = [];
+  try {
+    const dh = box.getAttribute && box.getAttribute('data-href');
+    const fromData = xStatusFromHref(dh);
+    if (fromData) return fromData;
+    for (const a of box.querySelectorAll('a[href]')) {
+      if (xTweetContainer(a.parentElement) !== box && xTweetContainer(a) !== box) continue;
+      const st = xStatusFromHref(absHref(a));
+      if (st) own.push({ a, st });
+    }
+  } catch (e) { /* keep */ }
+  if (!own.length) return null;
+  // The timestamp link (…-time id, or an <a> around <time>) is the post's own.
+  for (const o of own) {
+    if (/-time$/.test(o.a.id || '') || (o.a.querySelector && o.a.querySelector('time'))) return o.st;
+  }
+  return own[0].st;
+}
+
+function xTweetStatusForClick(ctx) {
+  if (!isXPage() || !ctx) return null;
+  try {
+    // 1. The post that contains the clicked element.
+    let box = xTweetContainer(ctx.target);
+    let st = xStatusOfTweet(box);
+    if (st) return st;
+    // 2. Elements stacked under the cursor point.
+    if (document.elementsFromPoint && typeof ctx.x === 'number') {
+      for (const n of document.elementsFromPoint(ctx.x, ctx.y) || []) {
+        st = xStatusOfTweet(xTweetContainer(n));
+        if (st) return st;
+      }
+    }
+    // 3. The nearest post vertically (click in a gap just above/below one).
+    let best = null, bestD = Infinity;
+    for (const b of document.querySelectorAll(X_TWEET_SEL)) {
+      const r = b.getBoundingClientRect();
+      if (!r.width && !r.height) continue;
+      if (typeof ctx.x === 'number' && (ctx.x < r.left - 40 || ctx.x > r.right + 40)) continue;
+      const d = ctx.y < r.top ? r.top - ctx.y : ctx.y > r.bottom ? ctx.y - r.bottom : 0;
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    if (best && bestD <= 120) {
+      st = xStatusOfTweet(best);
+      if (st) return st;
+    }
+  } catch (e) { /* keep */ }
+  return null;
+}
+
 function inspectLastClick() {
   const ctx = lastCtx;
   if (!ctx || (Date.now() - ctx.time) > 30000) {
@@ -144,8 +237,11 @@ function inspectLastClick() {
     const src = (media && (media.currentSrc || media.src)) || '';
     if (/^https?:/i.test(src)) mediaSrc = src;
   } catch (e) { /* keep false */ }
+  let tweetStatus = null;
+  try { tweetStatus = xTweetStatusForClick(ctx); } catch (e) { tweetStatus = null; }
   return {
     href,
+    tweetStatus,
     onLink: !!href,
     onMedia: isMediaNode(ctx.target),
     mediaSrc,
